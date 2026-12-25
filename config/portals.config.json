@@ -1,0 +1,517 @@
+{
+  "schema_version": "2.0.0",
+  "fx_rates_to_inr": {
+    "INR": 1.0,
+    "USD": 84.0,
+    "EUR": 91.0,
+    "GBP": 106.0
+  },
+  "integrations": [
+    {
+      "id": "jooble",
+      "name": "Jooble REST API",
+      "portal_ids": ["jooble"],
+      "description": "Official Jooble API. Keys are region-specific, so select the exact regional host matching your key.",
+      "docs_url": "https://jooble.org/api/about",
+      "fields": [
+        {
+          "key": "region_domain",
+          "label": "Regional Domain",
+          "type": "select",
+          "required": true,
+          "secret": false,
+          "default": "in.jooble.org",
+          "options": [
+            {"value": "in.jooble.org", "label": "India (in.jooble.org)"},
+            {"value": "jooble.org", "label": "United States / Global (jooble.org)"},
+            {"value": "uk.jooble.org", "label": "United Kingdom (uk.jooble.org)"},
+            {"value": "de.jooble.org", "label": "Germany (de.jooble.org)"},
+            {"value": "ca.jooble.org", "label": "Canada (ca.jooble.org)"},
+            {"value": "au.jooble.org", "label": "Australia (au.jooble.org)"},
+            {"value": "fr.jooble.org", "label": "France (fr.jooble.org)"},
+            {"value": "sg.jooble.org", "label": "Singapore (sg.jooble.org)"}
+          ],
+          "env_var": "JOOBLE_REGION_DOMAIN"
+        },
+        {
+          "key": "api_key",
+          "label": "API Key",
+          "type": "password",
+          "required": true,
+          "secret": true,
+          "placeholder": "Enter your Jooble API key",
+          "env_var": "JOOBLE_API_KEY"
+        }
+      ],
+      "required_when": "always"
+    },
+    {
+      "id": "adzuna",
+      "name": "Adzuna Jobs API",
+      "portal_ids": ["adzuna"],
+      "description": "Optional free-tier aggregator API providing structured postings and salary metadata by country.",
+      "docs_url": "https://developer.adzuna.com/",
+      "fields": [
+        {
+          "key": "country_code",
+          "label": "Country",
+          "type": "select",
+          "required": true,
+          "secret": false,
+          "default": "in",
+          "options": [
+            {"value": "in", "label": "India (in)"},
+            {"value": "us", "label": "United States (us)"},
+            {"value": "gb", "label": "United Kingdom (gb)"},
+            {"value": "de", "label": "Germany (de)"},
+            {"value": "ca", "label": "Canada (ca)"},
+            {"value": "au", "label": "Australia (au)"},
+            {"value": "sg", "label": "Singapore (sg)"},
+            {"value": "fr", "label": "France (fr)"},
+            {"value": "nl", "label": "Netherlands (nl)"}
+          ],
+          "env_var": "ADZUNA_COUNTRY_CODE"
+        },
+        {
+          "key": "app_id",
+          "label": "App ID",
+          "type": "text",
+          "required": true,
+          "secret": false,
+          "placeholder": "Adzuna application ID",
+          "env_var": "ADZUNA_APP_ID"
+        },
+        {
+          "key": "app_key",
+          "label": "App Key",
+          "type": "password",
+          "required": true,
+          "secret": true,
+          "placeholder": "Adzuna application key",
+          "env_var": "ADZUNA_APP_KEY"
+        }
+      ],
+      "required_when": "always"
+    },
+    {
+      "id": "search_discovery",
+      "name": "Web Search Discovery API",
+      "portal_ids": ["search_discovery"],
+      "description": "Choose one search API provider to discover direct ATS postings without hitting blocked search HTML. Recommended: Serper.dev, Brave Search API, or free self-hosted SearXNG. (Google CSE is legacy and sunsetting Jan 1, 2027.)",
+      "docs_url": "https://serper.dev/",
+      "provider_field": "provider",
+      "fields": [
+        {
+          "key": "provider",
+          "label": "Search Provider",
+          "type": "select",
+          "required": true,
+          "secret": false,
+          "default": "serper",
+          "options": [
+            {"value": "serper", "label": "Serper.dev (Recommended)"},
+            {"value": "brave", "label": "Brave Search API"},
+            {"value": "searxng", "label": "Self-Hosted SearXNG (Free)"},
+            {"value": "google_cse", "label": "Google Custom Search (Legacy / Sunsetting Jan 2027)"}
+          ],
+          "env_var": "SEARCH_PROVIDER"
+        },
+        {
+          "key": "serper_api_key",
+          "label": "Serper API Key",
+          "type": "password",
+          "required": false,
+          "secret": true,
+          "show_when": {"provider": "serper"},
+          "placeholder": "X-API-KEY from serper.dev",
+          "env_var": "SERPER_API_KEY"
+        },
+        {
+          "key": "brave_search_api_key",
+          "label": "Brave Search API Key",
+          "type": "password",
+          "required": false,
+          "secret": true,
+          "show_when": {"provider": "brave"},
+          "placeholder": "X-Subscription-Token from api.search.brave.com",
+          "env_var": "BRAVE_SEARCH_API_KEY"
+        },
+        {
+          "key": "google_cse_api_key",
+          "label": "Google CSE API Key",
+          "type": "password",
+          "required": false,
+          "secret": true,
+          "show_when": {"provider": "google_cse"},
+          "placeholder": "Google Custom Search JSON API key",
+          "env_var": "GOOGLE_CSE_API_KEY"
+        },
+        {
+          "key": "google_cse_cx",
+          "label": "Google CSE Engine ID (CX)",
+          "type": "text",
+          "required": false,
+          "secret": false,
+          "show_when": {"provider": "google_cse"},
+          "placeholder": "Programmable Search Engine cx ID",
+          "env_var": "GOOGLE_CSE_CX"
+        },
+        {
+          "key": "searxng_base_url",
+          "label": "SearXNG Base URL",
+          "type": "text",
+          "required": false,
+          "secret": false,
+          "show_when": {"provider": "searxng"},
+          "placeholder": "https://search.example.com",
+          "env_var": "SEARXNG_BASE_URL"
+        }
+      ],
+      "required_when": "by_provider",
+      "provider_requirements": {
+        "serper": ["serper_api_key"],
+        "brave": ["brave_search_api_key"],
+        "google_cse": ["google_cse_api_key", "google_cse_cx"],
+        "searxng": ["searxng_base_url"]
+      }
+    },
+    {
+      "id": "email_alerts",
+      "name": "Email Alert Sync (IMAP)",
+      "portal_ids": ["cutshort", "wellfound"],
+      "description": "Shared inbox/label reader for saved job-alert emails from login-gated or Turnstile-protected portals (Cutshort, Wellfound, etc.).",
+      "docs_url": "https://support.google.com/accounts/answer/185833",
+      "fields": [
+        {
+          "key": "imap_host",
+          "label": "IMAP Host",
+          "type": "text",
+          "required": true,
+          "secret": false,
+          "default": "imap.gmail.com",
+          "placeholder": "imap.gmail.com",
+          "env_var": "ALERT_EMAIL_IMAP_HOST"
+        },
+        {
+          "key": "imap_port",
+          "label": "IMAP Port",
+          "type": "number",
+          "required": true,
+          "secret": false,
+          "default": 993,
+          "placeholder": "993",
+          "env_var": "ALERT_EMAIL_IMAP_PORT"
+        },
+        {
+          "key": "imap_user",
+          "label": "Email Address",
+          "type": "text",
+          "required": true,
+          "secret": false,
+          "placeholder": "alerts@example.com",
+          "env_var": "ALERT_EMAIL_IMAP_USER"
+        },
+        {
+          "key": "imap_pass",
+          "label": "App Password / Secret",
+          "type": "password",
+          "required": true,
+          "secret": true,
+          "placeholder": "Provider App Password",
+          "env_var": "ALERT_EMAIL_IMAP_PASS"
+        },
+        {
+          "key": "imap_folder",
+          "label": "Folder / Label",
+          "type": "text",
+          "required": false,
+          "secret": false,
+          "default": "INBOX",
+          "placeholder": "INBOX or job-alerts",
+          "env_var": "ALERT_EMAIL_FOLDER"
+        }
+      ],
+      "required_when": "always"
+    }
+  ],
+  "portals": [
+    {
+      "id": "company_careers",
+      "name": "Company Career Sites (ATS)",
+      "tier": "tier1_api",
+      "use_remote_ctc_filter": false,
+      "schedule_interval_minutes": 180,
+      "max_pages": 1,
+      "concurrency": 4,
+      "delay_min_ms": 150,
+      "delay_max_ms": 400,
+      "cooldown_minutes_on_429": 15,
+      "base_url": "https://boards.greenhouse.io/",
+      "integration_id": null,
+      "notes": "Direct Greenhouse, Lever, and Ashby public JSON endpoints."
+    },
+    {
+      "id": "feeds",
+      "name": "Public Job Feeds (RSS/JSON)",
+      "tier": "tier1_api",
+      "use_remote_ctc_filter": false,
+      "schedule_interval_minutes": 180,
+      "max_pages": 2,
+      "concurrency": 2,
+      "delay_min_ms": 300,
+      "delay_max_ms": 700,
+      "cooldown_minutes_on_429": 20,
+      "base_url": "https://remoteok.com/",
+      "integration_id": null,
+      "notes": "Public RSS/JSON job boards filtered locally against the active user's search config."
+    },
+    {
+      "id": "foundit",
+      "name": "Foundit (Monster India)",
+      "tier": "tier1_api",
+      "use_remote_ctc_filter": false,
+      "schedule_interval_minutes": 180,
+      "max_pages": 5,
+      "concurrency": 1,
+      "delay_min_ms": 800,
+      "delay_max_ms": 1800,
+      "cooldown_minutes_on_429": 30,
+      "base_url": "https://www.foundit.in/",
+      "integration_id": null,
+      "notes": "Public middleware JSON endpoint connector."
+    },
+    {
+      "id": "linkedin",
+      "name": "LinkedIn",
+      "tier": "tier1_api",
+      "use_remote_ctc_filter": false,
+      "schedule_interval_minutes": 240,
+      "max_pages": 6,
+      "concurrency": 1,
+      "delay_min_ms": 3000,
+      "delay_max_ms": 7000,
+      "cooldown_minutes_on_429": 30,
+      "default_tpr": "r604800",
+      "base_url": "https://www.linkedin.com/jobs/",
+      "integration_id": null,
+      "notes": "Guest API with concurrency=1, jittered pacing (3-7s), configurable f_TPR, and persisted 429 cooldown."
+    },
+    {
+      "id": "indeed",
+      "name": "Indeed",
+      "tier": "tier1_api",
+      "use_remote_ctc_filter": false,
+      "schedule_interval_minutes": 240,
+      "max_pages": 4,
+      "results_wanted": 25,
+      "default_hours_old": 168,
+      "concurrency": 1,
+      "delay_min_ms": 1500,
+      "delay_max_ms": 3500,
+      "cooldown_minutes_on_429": 45,
+      "base_url": "https://www.indeed.com/",
+      "integration_id": null,
+      "notes": "JobSpy mobile GraphQL connector parameterized dynamically by user country, location, role, and work mode."
+    },
+    {
+      "id": "instahyre",
+      "name": "Instahyre",
+      "tier": "tier1_api",
+      "use_remote_ctc_filter": false,
+      "schedule_interval_minutes": 180,
+      "max_pages": 4,
+      "concurrency": 1,
+      "delay_min_ms": 1200,
+      "delay_max_ms": 2200,
+      "cooldown_minutes_on_429": 30,
+      "base_url": "https://www.instahyre.com/search-jobs/",
+      "integration_id": null,
+      "notes": "Public candidate_opportunities JSON API with repeated jobLocations/job_functions params, jittered pacing, and local filtering."
+    },
+    {
+      "id": "search_discovery",
+      "name": "Web Search Discovery",
+      "tier": "tier1_api",
+      "use_remote_ctc_filter": false,
+      "schedule_interval_minutes": 360,
+      "max_pages": 3,
+      "concurrency": 1,
+      "delay_min_ms": 800,
+      "delay_max_ms": 1800,
+      "cooldown_minutes_on_429": 30,
+      "base_url": "https://www.google.com/",
+      "integration_id": "search_discovery",
+      "notes": "Pluggable Search API configured per user under Settings -> Integrations."
+    },
+    {
+      "id": "jooble",
+      "name": "Jooble (REST API)",
+      "tier": "tier1_api",
+      "use_remote_ctc_filter": false,
+      "schedule_interval_minutes": 240,
+      "max_pages": 2,
+      "results_per_page": 50,
+      "concurrency": 1,
+      "delay_min_ms": 500,
+      "delay_max_ms": 1200,
+      "cooldown_minutes_on_429": 1440,
+      "base_url": "https://jooble.org/api/about",
+      "integration_id": "jooble",
+      "notes": "Region-specific REST API configured per user under Settings -> Integrations (quota-safe: max 2 req/scan, 50 results/page; 429 resets midnight UTC)."
+    },
+    {
+      "id": "naukri",
+      "name": "Naukri",
+      "tier": "tier2_browser",
+      "use_remote_ctc_filter": false,
+      "schedule_interval_minutes": 240,
+      "max_pages": 4,
+      "concurrency": 1,
+      "delay_min_ms": 2500,
+      "delay_max_ms": 5000,
+      "cooldown_minutes_on_429": 60,
+      "base_url": "https://www.naukri.com/",
+      "integration_id": null,
+      "notes": "Akamai-protected CSR portal; routed via Tier 2 Patchright passive jobapi/v3/search JSON interception."
+    },
+    {
+      "id": "hirist",
+      "name": "Hirist",
+      "tier": "tier1_api",
+      "use_remote_ctc_filter": false,
+      "schedule_interval_minutes": 240,
+      "max_pages": 3,
+      "page_size": 30,
+      "concurrency": 1,
+      "delay_min_ms": 500,
+      "delay_max_ms": 1200,
+      "cooldown_minutes_on_429": 30,
+      "base_url": "https://www.hirist.com/",
+      "integration_id": null,
+      "notes": "Promoted to Tier 1 API: public gladiator.hirist.com/job/search JSON endpoint works directly over HTTP with zero browser overhead."
+    },
+    {
+      "id": "talent500",
+      "name": "Talent500",
+      "tier": "tier1_api",
+      "use_remote_ctc_filter": false,
+      "schedule_interval_minutes": 240,
+      "max_pages": 3,
+      "page_size": 40,
+      "concurrency": 1,
+      "delay_min_ms": 500,
+      "delay_max_ms": 1200,
+      "cooldown_minutes_on_429": 30,
+      "base_url": "https://talent500.com/joblist/",
+      "integration_id": null,
+      "notes": "Promoted to Tier 1 API: public prod-warmachine.talent500.co/api/v3/jobs/search/ JSON endpoint works directly over HTTP with zero browser overhead."
+    },
+    {
+      "id": "cutshort",
+      "name": "Cutshort",
+      "tier": "tier3_email",
+      "use_remote_ctc_filter": false,
+      "schedule_interval_minutes": 180,
+      "max_pages": 1,
+      "lookback_days": 14,
+      "concurrency": 1,
+      "delay_min_ms": 250,
+      "delay_max_ms": 500,
+      "cooldown_minutes_on_429": 30,
+      "base_url": "https://cutshort.io/jobs",
+      "integration_id": "email_alerts",
+      "email_alert_guide": {
+        "steps": [
+          "Log in to Cutshort and create a saved job alert matching your active Search Config.",
+          "Route or forward Cutshort alert emails (from cutshort.io) into the IMAP folder configured in Settings -> Integrations -> Email Alert Sync.",
+          "Alternatively, paste raw alert HTML or job URLs directly using Quick Import below."
+        ]
+      },
+      "notes": "Session-gated search; ingested via Tier 3 read-only IMAP Email Alert Sync (BODY.PEEK[]) or Quick Import."
+    },
+    {
+      "id": "wellfound",
+      "name": "Wellfound (AngelList)",
+      "tier": "tier3_email",
+      "use_remote_ctc_filter": false,
+      "schedule_interval_minutes": 180,
+      "max_pages": 1,
+      "lookback_days": 14,
+      "concurrency": 1,
+      "delay_min_ms": 250,
+      "delay_max_ms": 500,
+      "cooldown_minutes_on_429": 30,
+      "base_url": "https://wellfound.com/jobs",
+      "integration_id": "email_alerts",
+      "email_alert_guide": {
+        "steps": [
+          "Log in to Wellfound and enable email alerts for a saved search matching your active Search Config.",
+          "Route or forward Wellfound/AngelList alert emails (wellfound.com / angel.co) into the IMAP folder configured in Settings -> Integrations -> Email Alert Sync.",
+          "Alternatively, paste raw alert HTML or job URLs directly using Quick Import below."
+        ]
+      },
+      "notes": "Cloudflare Turnstile & login-gated GraphQL; ingested via Tier 3 read-only IMAP Email Alert Sync (BODY.PEEK[]) or Quick Import."
+    },
+    {
+      "id": "ambitionbox",
+      "name": "AmbitionBox",
+      "tier": "tier2_browser",
+      "use_remote_ctc_filter": false,
+      "schedule_interval_minutes": 720,
+      "max_pages": 2,
+      "concurrency": 1,
+      "delay_min_ms": 2500,
+      "delay_max_ms": 5000,
+      "cooldown_minutes_on_429": 60,
+      "base_url": "https://www.ambitionbox.com/jobs",
+      "integration_id": null,
+      "notes": "InfoEdge /verify anti-bot gated portal; routed via Tier 2 passive JSON interception and toggleable per user."
+    },
+    {
+      "id": "timesjobs",
+      "name": "TimesJobs",
+      "tier": "tier1_api",
+      "use_remote_ctc_filter": false,
+      "schedule_interval_minutes": 720,
+      "max_pages": 3,
+      "page_size": 20,
+      "concurrency": 1,
+      "delay_min_ms": 500,
+      "delay_max_ms": 1200,
+      "cooldown_minutes_on_429": 30,
+      "base_url": "https://www.timesjobs.com/",
+      "integration_id": null,
+      "notes": "Promoted to Tier 1 API: public tjapi.timesjobs.com/search/api/v1/search/jobs/list POST JSON works directly over HTTP."
+    },
+    {
+      "id": "freshersworld",
+      "name": "Freshersworld",
+      "tier": "tier1_api",
+      "use_remote_ctc_filter": false,
+      "schedule_interval_minutes": 720,
+      "max_pages": 2,
+      "concurrency": 1,
+      "delay_min_ms": 1000,
+      "delay_max_ms": 2200,
+      "cooldown_minutes_on_429": 30,
+      "base_url": "https://www.freshersworld.com/jobs",
+      "integration_id": null,
+      "notes": "Public HTML listing portal routed via Tier1HttpClient; individually toggleable per user."
+    },
+    {
+      "id": "shine",
+      "name": "Shine",
+      "tier": "tier1_api",
+      "use_remote_ctc_filter": false,
+      "schedule_interval_minutes": 720,
+      "max_pages": 2,
+      "concurrency": 1,
+      "delay_min_ms": 1000,
+      "delay_max_ms": 2200,
+      "cooldown_minutes_on_429": 30,
+      "base_url": "https://www.shine.com/",
+      "integration_id": null,
+      "notes": "Public HTML listing portal routed via Tier1HttpClient; individually toggleable per user."
+    }
+  ]
+}

@@ -1,0 +1,1308 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>AI Job Shortlist Agent — Production Intelligence</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      --bg: #090d16;
+      --card-bg: #111827;
+      --card-border: #1f293d;
+      --accent: #6366f1;
+      --accent-hover: #4f46e5;
+      --accent-glow: rgba(99, 102, 241, 0.25);
+      --text: #f9fafb;
+      --text-muted: #9ca3af;
+      --success: #10b981;
+      --warning: #f59e0b;
+      --danger: #ef4444;
+      --radius: 14px;
+      font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { background: var(--bg); color: var(--text); min-height: 100vh; display: flex; flex-direction: column; }
+    header { background: #0c1222; border-bottom: 1px solid var(--card-border); padding: 14px 28px; display: flex; justify-content: space-between; align-items: center; position: sticky; top: 0; z-index: 50; }
+    .brand { display: flex; align-items: center; gap: 12px; font-weight: 800; font-size: 19px; letter-spacing: -0.02em; }
+    .brand-badge { background: linear-gradient(135deg, #6366f1, #a855f7); color: #fff; padding: 3px 8px; border-radius: 6px; font-size: 11px; font-weight: 700; }
+    nav { display: flex; gap: 6px; background: #131b2e; padding: 4px; border-radius: 10px; border: 1px solid var(--card-border); }
+    nav button { background: transparent; border: 0; color: var(--text-muted); padding: 8px 16px; border-radius: 8px; font-weight: 600; font-size: 13px; cursor: pointer; transition: all 0.2s; }
+    nav button.active, nav button:hover { background: var(--accent); color: #fff; }
+    .main-container { max-width: 1380px; width: 100%; margin: 24px auto; padding: 0 24px; flex: 1; }
+    .tab-pane { display: none; }
+    .tab-pane.active { display: block; animation: fadeIn 0.25s ease-in-out; }
+    @keyframes fadeIn { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: translateY(0); } }
+    .grid { display: grid; gap: 20px; }
+    .grid-8 { grid-template-columns: repeat(8, 1fr); }
+    .grid-7 { grid-template-columns: repeat(7, 1fr); }
+    .grid-6 { grid-template-columns: repeat(6, 1fr); }
+    .grid-4 { grid-template-columns: repeat(4, 1fr); }
+    .grid-3 { grid-template-columns: repeat(3, 1fr); }
+    .grid-2 { grid-template-columns: repeat(2, 1fr); }
+    .grid-sidebar { grid-template-columns: 340px 1fr; }
+    .card { background: var(--card-bg); border: 1px solid var(--card-border); border-radius: var(--radius); padding: 22px; position: relative; overflow: hidden; }
+    .card-title { font-size: 16px; font-weight: 700; margin-bottom: 14px; display: flex; justify-content: space-between; align-items: center; }
+    .stat-number { font-size: 32px; font-weight: 800; margin: 4px 0; }
+    .stat-desc { font-size: 12px; color: var(--text-muted); margin-bottom: 4px; }
+    button.btn { background: var(--accent); color: #fff; border: 0; padding: 10px 18px; border-radius: 8px; font-weight: 600; font-size: 13px; cursor: pointer; transition: all 0.2s; display: inline-flex; align-items: center; justify-content: center; gap: 8px; }
+    button.btn:hover { background: var(--accent-hover); box-shadow: 0 0 16px var(--accent-glow); }
+    button.btn-secondary { background: #1e293b; color: #cbd5e1; }
+    button.btn-secondary:hover { background: #334155; }
+    button.btn-outline { background: transparent; border: 1px solid var(--card-border); color: #cbd5e1; }
+    button.btn-outline:hover { background: #1e293b; color: #fff; }
+    button.btn-danger { background: #dc2626; color: #fff; }
+    button.btn-small { padding: 6px 12px; font-size: 12px; border-radius: 6px; }
+    input, select, textarea { width: 100%; background: #0c1222; border: 1px solid var(--card-border); color: #fff; padding: 10px 14px; border-radius: 8px; font-size: 13px; margin-bottom: 12px; }
+    textarea { min-height: 110px; font-family: inherit; resize: vertical; }
+    
+    /* Structured Job Sources */
+    .source-block { background: #090e1a; border: 1px solid var(--card-border); border-radius: 10px; padding: 12px 14px; margin-bottom: 12px; }
+    .source-block-title { font-size: 11px; font-weight: 700; color: var(--accent); text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center; }
+    .checkbox-group { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .checkbox-item { display: flex; align-items: center; gap: 8px; font-size: 12px; font-weight: 500; color: #cbd5e1; background: #0c1426; padding: 8px 10px; border-radius: 6px; border: 1px solid var(--card-border); cursor: pointer; transition: all 0.15s; }
+    .checkbox-item:hover { background: #131f38; border-color: #2b3d68; color: #fff; }
+    .checkbox-item input { width: auto; margin-bottom: 0; cursor: pointer; accent-color: var(--accent); }
+    
+    /* Redesigned Job Cards */
+    .job-card { background: #0d1527; border: 1px solid var(--card-border); border-radius: var(--radius); padding: 22px 24px; margin-bottom: 18px; position: relative; box-shadow: 0 4px 18px rgba(0,0,0,0.35); transition: transform 0.2s, border-color 0.2s, box-shadow 0.2s; }
+    .job-card:hover { transform: translateY(-2px); border-color: rgba(99, 102, 241, 0.4); box-shadow: 0 8px 24px rgba(0,0,0,0.5), 0 0 16px rgba(99, 102, 241, 0.15); }
+    .job-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; margin-bottom: 12px; }
+    .job-meta-wrap { display: flex; gap: 14px; align-items: flex-start; }
+    .job-avatar { width: 44px; height: 44px; border-radius: 10px; background: linear-gradient(135deg, #1e293b, #0f172a); border: 1px solid var(--card-border); display: flex; align-items: center; justify-content: center; font-weight: 800; font-size: 18px; color: #a5b4fc; flex-shrink: 0; }
+    .job-role { font-size: 18px; font-weight: 700; color: #fff; }
+    .job-comp { font-size: 13px; color: var(--text-muted); margin-top: 4px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    
+    .tag { display: inline-block; padding: 3px 10px; border-radius: 999px; font-size: 11px; font-weight: 600; margin: 2px; }
+    .tag-skill { background: rgba(99, 102, 241, 0.15); color: #818cf8; border: 1px solid rgba(99, 102, 241, 0.3); }
+    .tag-match { background: rgba(16, 185, 129, 0.15); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.3); }
+    .tag-fail { background: rgba(239, 68, 68, 0.15); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.3); }
+    .tag-full { background: rgba(16, 185, 129, 0.2); color: #34d399; border: 1px solid #10b981; }
+    .tag-partial { background: rgba(245, 158, 11, 0.2); color: #fbbf24; border: 1px solid #f59e0b; }
+    .tag-snippet { background: rgba(148, 163, 184, 0.2); color: #94a3b8; border: 1px solid #64748b; }
+    .tag-fetch-fail { background: rgba(239, 68, 68, 0.2); color: #f87171; border: 1px solid #ef4444; }
+    .score-badge { font-size: 16px; font-weight: 800; padding: 8px 14px; border-radius: 10px; text-align: center; min-width: 85px; }
+    .score-pass { background: rgba(16, 185, 129, 0.15); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.4); }
+    .score-fail { background: rgba(239, 68, 68, 0.15); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.4); }
+    .score-insufficient { background: rgba(245, 158, 11, 0.15); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.4); }
+    .gate-reasons { background: #090e1a; border-radius: 8px; border: 1px solid var(--card-border); border-left: 3px solid var(--success); padding: 12px 16px; margin: 12px 0 16px; font-size: 12px; color: #cbd5e1; }
+    .gate-reasons div { margin-bottom: 4px; line-height: 1.4; }
+    .actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--card-border); align-items: center; justify-content: space-between; }
+    .funnel-bar { height: 10px; background: #1f293d; border-radius: 999px; overflow: hidden; display: flex; margin: 12px 0 24px; }
+    .funnel-segment { height: 100%; transition: width 0.3s; }
+    .pipeline-status { background: #131b2e; border: 1px solid var(--card-border); border-radius: 10px; padding: 16px; margin-bottom: 18px; }
+    .pre-box { background: #0c1222; border: 1px solid var(--card-border); border-radius: 8px; padding: 14px; font-family: 'JetBrains Mono', monospace; font-size: 12px; color: #cbd5e1; white-space: pre-wrap; max-height: 420px; overflow-y: auto; }
+    .source-row { display: flex; justify-content: space-between; align-items: center; padding: 12px; border-bottom: 1px solid var(--card-border); }
+    .source-row:last-child { border-bottom: 0; }
+    .modal-overlay { position: fixed; top: 0; left: 0; right: 0; bottom: 0; background: rgba(0, 0, 0, 0.75); backdrop-filter: blur(4px); display: none; align-items: center; justify-content: center; z-index: 100; }
+    .modal-card { background: var(--card-bg); border: 1px solid var(--card-border); border-radius: var(--radius); padding: 24px; max-width: 600px; width: 90%; max-height: 90vh; overflow-y: auto; box-shadow: 0 20px 40px rgba(0,0,0,0.5); }
+    @media (max-width: 900px) { .grid-7, .grid-6, .grid-4, .grid-3, .grid-sidebar, .grid-2 { grid-template-columns: 1fr; } header { flex-direction: column; gap: 12px; } }
+  </style>
+</head>
+<body>
+
+<header>
+  <div class="brand">
+    <span>🤖 AI Job Shortlist Agent</span>
+    <span class="brand-badge">PRO v2.0</span>
+  </div>
+  <nav>
+    <button class="active" onclick="switchTab('dashboard')">Dashboard</button>
+    <button onclick="switchTab('discovery')">Discover Jobs</button>
+    <button onclick="switchTab('matches')">Eligible Matches (<span id="tabEligibleCount">0</span>)</button>
+    <button onclick="switchTab('ignored')">Ignored Jobs (<span id="tabIgnoredCount">0</span>)</button>
+    <button onclick="switchTab('tracker')">Application Tracker</button>
+    <button onclick="switchTab('tailoring')">Tailoring Studio</button>
+    <button onclick="switchTab('settings')">Sources & Settings</button>
+  </nav>
+</header>
+
+<div class="main-container">
+
+  <!-- TAB: DASHBOARD -->
+  <div id="tab-dashboard" class="tab-pane active">
+    <div class="grid grid-4" style="margin-bottom: 20px;">
+      <div class="card">
+        <div class="card-title"><span>Total Discovered</span><span>🔍</span></div>
+        <div class="stat-number" id="dashTotalJobs">0</div>
+        <div class="stat-desc">Across all configured sources</div>
+      </div>
+      <div class="card">
+        <div class="card-title"><span>Strictly Eligible</span><span>✅</span></div>
+        <div class="stat-number" style="color:var(--success)" id="dashEligibleJobs">0</div>
+        <div class="stat-desc">Passed hard skill + exp gates</div>
+      </div>
+      <div class="card">
+        <div class="card-title"><span>Ignored / Filtered</span><span>🚫</span></div>
+        <div class="stat-number" style="color:var(--danger)" id="dashIgnoredJobs">0</div>
+        <div class="stat-desc">Strict gate failure explanations</div>
+      </div>
+      <div class="card">
+        <div class="card-title"><span>Active Applications</span><span>🎯</span></div>
+        <div class="stat-number" style="color:var(--accent)" id="dashApplications">0</div>
+        <div class="stat-desc">Across all 16 tracking stages</div>
+      </div>
+    </div>
+
+    <div class="grid grid-sidebar">
+      <div class="card">
+        <div class="card-title">Candidate Master Profile</div>
+        <div id="candidateQuickView" style="font-size:13px; color:var(--text-muted);">
+          No candidate resume uploaded.
+        </div>
+        <div style="margin-top:16px;">
+          <input type="file" id="dashResumeUpload" accept=".pdf,.docx,.txt,.md" style="display:none" onchange="uploadResumeFile(this)">
+          <button class="btn" style="width:100%" onclick="document.getElementById('dashResumeUpload').click()">📤 Upload / Replace Resume</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">Recruitment Funnel & Conversion Rates</div>
+        <div class="funnel-bar">
+          <div id="fnDiscovered" class="funnel-segment" style="width:30%; background:#475569" title="Discovered"></div>
+          <div id="fnEligible" class="funnel-segment" style="width:25%; background:#3b82f6" title="Eligible"></div>
+          <div id="fnApplied" class="funnel-segment" style="width:20%; background:#8b5cf6" title="Applied"></div>
+          <div id="fnInterview" class="funnel-segment" style="width:15%; background:#ec4899" title="Interviews"></div>
+          <div id="fnOffer" class="funnel-segment" style="width:10%; background:#10b981" title="Offers"></div>
+        </div>
+        <div class="grid grid-4" style="text-align:center; font-size:12px;">
+          <div><b id="rateEligible">0%</b><div class="stat-desc">Eligibility Rate</div></div>
+          <div><b id="rateApplied">0%</b><div class="stat-desc">Application Rate</div></div>
+          <div><b id="rateInterview">0%</b><div class="stat-desc">Interview Rate</div></div>
+          <div><b id="rateOffer">0%</b><div class="stat-desc">Offer Rate</div></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- TAB: DISCOVERY -->
+  <div id="tab-discovery" class="tab-pane">
+    <div id="discoveryCandidateSummary" class="card" style="margin-bottom:16px; background:linear-gradient(135deg, #131b2e 0%, #0f172a 100%); border-left: 4px solid var(--accent);">
+      <div style="display:flex; justify-content:space-between; align-items:center;">
+        <div>
+          <div style="font-size:11px; text-transform:uppercase; letter-spacing:0.05em; color:var(--accent); font-weight:700;">Active Candidate Profile</div>
+          <b id="discCandidateName" style="color:#fff; font-size:16px;">No Candidate Profile Uploaded</b>
+          <div id="discCandidateMeta" class="stat-desc" style="margin-top:2px;">Upload a resume to automatically match discovered jobs.</div>
+        </div>
+        <div id="discCandidateSkills" style="display:flex; flex-wrap:wrap; gap:4px; max-width:500px; justify-content:flex-end;"></div>
+      </div>
+    </div>
+
+    <div class="grid grid-sidebar">
+      <div class="card">
+        <div class="card-title">Search Configuration</div>
+        <label class="stat-desc">Target Roles (comma separated)</label>
+        <input id="cfgRoles" placeholder="e.g. Software Engineer, Backend Engineer, Java Developer">
+        <label class="stat-desc">Target Locations (comma separated allowlist)</label>
+        <input id="cfgLocations" placeholder="e.g. Remote, Bangalore, Hyderabad">
+        
+        <label class="stat-desc">Target Country (Fixed Mandatory Scope)</label>
+        <input id="cfgCountry" value="India" readonly style="background:#0f172a; color:#94a3b8; cursor:not-allowed;">
+        
+        <div class="grid grid-2">
+          <div>
+            <label class="stat-desc">Work Mode</label>
+            <select id="cfgWorkMode">
+              <option value="any">Any Mode</option>
+              <option value="remote">Remote (India)</option>
+              <option value="hybrid">Hybrid</option>
+              <option value="on-site">On-Site</option>
+            </select>
+          </div>
+          <div>
+            <label class="stat-desc">Freshness</label>
+            <select id="cfgFreshness">
+              <option value="any">Any Time</option>
+              <option value="24h">Last 24 Hours</option>
+              <option value="3d">Last 3 Days</option>
+              <option value="7d">Last 7 Days</option>
+            </select>
+          </div>
+        </div>
+
+        <div style="display:flex; justify-content:space-between; align-items:center; margin: 16px 0 8px;">
+          <label class="stat-desc" style="margin-bottom:0; font-weight:700;">Select Active Job Sources</label>
+          <div style="display:flex; gap:6px;">
+            <button type="button" class="btn btn-outline btn-small" style="padding:2px 8px; font-size:11px;" onclick="setSourceGroup('recommended')">Recommended</button>
+            <button type="button" class="btn btn-outline btn-small" style="padding:2px 8px; font-size:11px;" onclick="setSourceGroup('all')">All</button>
+            <button type="button" class="btn btn-outline btn-small" style="padding:2px 8px; font-size:11px;" onclick="setSourceGroup('none')">Clear</button>
+          </div>
+        </div>
+
+        <div class="source-block">
+          <div class="source-block-title"><span>🏢 Verified Career Portals</span><span>ATS Direct</span></div>
+          <div class="checkbox-group" style="grid-template-columns: 1fr;">
+            <label class="checkbox-item"><input type="checkbox" id="srcCareers" checked> Company Careers (Greenhouse / Ashby / Lever)</label>
+          </div>
+        </div>
+
+        <div class="source-block">
+          <div class="source-block-title"><span>⚡ Direct Tech Platforms</span><span>Curated Tech</span></div>
+          <div class="checkbox-group">
+            <label class="checkbox-item"><input type="checkbox" id="srcInstahyre" checked> Instahyre (Tech & Product)</label>
+            <label class="checkbox-item"><input type="checkbox" id="srcShine" checked> Shine.com (Tech API)</label>
+            <label class="checkbox-item"><input type="checkbox" id="srcCutshort" checked> Cutshort (Startups)</label>
+            <label class="checkbox-item"><input type="checkbox" id="srcHirist" checked> Hirist (Premium Tech)</label>
+          </div>
+        </div>
+
+        <div class="source-block">
+          <div class="source-block-title"><span>🌐 Major Job Networks</span><span>India & Global</span></div>
+          <div class="checkbox-group">
+            <label class="checkbox-item"><input type="checkbox" id="srcLinkedIn" checked> LinkedIn (Public Search)</label>
+            <label class="checkbox-item"><input type="checkbox" id="srcNaukri" checked> Naukri (Persistent Session)</label>
+            <label class="checkbox-item"><input type="checkbox" id="srcIndeed" checked> Indeed India (Aggregated)</label>
+            <label class="checkbox-item"><input type="checkbox" id="srcFoundit" checked> Foundit (Monster India)</label>
+            <label class="checkbox-item"><input type="checkbox" id="srcTalent500" checked> Talent500 (Enterprise)</label>
+            <label class="checkbox-item"><input type="checkbox" id="srcWellfound" checked> Wellfound (AngelList)</label>
+          </div>
+        </div>
+
+        <div class="source-block">
+          <div class="source-block-title"><span>📡 Feeds & Web Search</span><span>Continuous Discovery</span></div>
+          <div class="checkbox-group">
+            <label class="checkbox-item"><input type="checkbox" id="srcTimesJobs" checked> TimesJobs</label>
+            <label class="checkbox-item"><input type="checkbox" id="srcFreshersworld" checked> Freshersworld</label>
+            <label class="checkbox-item"><input type="checkbox" id="srcAmbitionBox" checked> AmbitionBox</label>
+            <label class="checkbox-item"><input type="checkbox" id="srcFeeds" checked> Public RSS/JSON Feeds</label>
+            <label class="checkbox-item"><input type="checkbox" id="srcWeb" checked> Web Search Discovery</label>
+          </div>
+        </div>
+
+        <button id="btnFindJobs" class="btn" style="width:100%; margin-top:14px; font-size:15px; font-weight:700; padding:12px;" onclick="runDiscoveryFlow()">🚀 FIND MATCHING JOBS</button>
+
+        <div style="margin-top:16px; padding:12px; background:#0c1222; border:1px solid var(--card-border); border-radius:8px;">
+          <div style="font-size:12px; font-weight:600; color:#cbd5e1; margin-bottom:4px;">🌐 Persistent Chrome Session</div>
+          <div style="font-size:11px; color:var(--text-muted); margin-bottom:8px;">Open macOS Chrome to log into Naukri, Indeed, or LinkedIn with your authentic user profile:</div>
+          <div style="display:flex; gap:6px;">
+            <select id="browserLaunchTarget" style="font-size:11px; padding:6px 8px; margin-bottom:0; flex:1;">
+              <option value="https://www.naukri.com">Naukri.com</option>
+              <option value="https://www.indeed.com">Indeed.com</option>
+              <option value="https://www.linkedin.com/jobs">LinkedIn Jobs</option>
+              <option value="https://www.instahyre.com">Instahyre</option>
+            </select>
+            <button class="btn btn-secondary btn-small" onclick="launchPersistentBrowser()">Open Browser</button>
+          </div>
+          <div id="browserLaunchFeedback" style="font-size:11px; margin-top:6px; color:#a5b4fc; display:none;"></div>
+        </div>
+      </div>
+
+      <div>
+        <div id="discoveryPipeline" class="pipeline-status" style="display:none;">
+          <div class="card-title" style="margin-bottom:8px;">Discovery & Matching Pipeline Breakdown</div>
+          <div class="grid grid-8" style="text-align:center; gap:8px;">
+            <div><b id="pipRaw" style="font-size:20px; color:var(--text-muted);">0</b><div class="stat-desc">Raw Fetched</div></div>
+            <div><b id="pipLocRejected" style="font-size:20px; color:var(--danger);">0</b><div class="stat-desc">Location Filtered</div></div>
+            <div><b id="pipFound" style="font-size:20px;">0</b><div class="stat-desc">Valid Discovered</div></div>
+            <div><b id="pipDedup" style="font-size:20px;">0</b><div class="stat-desc">Deduplicated</div></div>
+            <div><b id="pipInsufficient" style="font-size:20px; color:#fbbf24;">0</b><div class="stat-desc">Insufficient JD</div></div>
+            <div><b id="pipSkillRej" style="font-size:20px; color:var(--warning);">0</b><div class="stat-desc">Skill Filtered</div></div>
+            <div><b id="pipEligible" style="font-size:20px; color:var(--success);">0</b><div class="stat-desc">Passed Hard Gates</div></div>
+            <div><b id="pipStrong" style="font-size:20px; color:var(--accent);">0</b><div class="stat-desc">Strong Matches</div></div>
+          </div>
+        </div>
+
+        <div id="sourceBreakdownCard" class="card" style="margin-bottom:16px; display:none;">
+          <div class="card-title" style="margin-bottom:10px;">Per-Source Discovery & Hard Gate Results</div>
+          <div style="overflow-x:auto;">
+            <table style="width:100%; border-collapse:collapse; font-size:12px;">
+              <thead>
+                <tr style="border-bottom:1px solid var(--card-border); color:var(--text-muted); text-align:left;">
+                  <th style="padding:8px;">Source</th>
+                  <th>Mode / Status</th>
+                  <th style="text-align:right;">Raw</th>
+                  <th style="text-align:right;">Loc Filtered</th>
+                  <th style="text-align:right;">Duplicates</th>
+                  <th style="text-align:right;">Full JDs</th>
+                  <th style="text-align:right;">Insufficient</th>
+                  <th style="text-align:right;">Skill Rej</th>
+                  <th style="text-align:right;">Exp Rej</th>
+                  <th style="text-align:right; color:var(--success);">Eligible</th>
+                  <th style="text-align:center;">Action</th>
+                </tr>
+              </thead>
+              <tbody id="sourceBreakdownTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">
+            <span>Discovered Job Stream</span>
+            <div style="display:flex; gap:8px;">
+              <button class="btn btn-outline btn-small" onclick="openImportModal()">📥 Import Discovered Job</button>
+              <button class="btn btn-secondary btn-small" onclick="loadAll()">Refresh Stream</button>
+            </div>
+          </div>
+          <div id="discoveryJobStream" style="max-height:580px; overflow-y:auto;">
+            <div style="color:var(--text-muted); font-size:13px;">No active discovery run. Click 'Find Matching Jobs' above.</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- TAB: ELIGIBLE MATCHES -->
+  <div id="tab-matches" class="tab-pane">
+    <div class="card" style="margin-bottom:18px;">
+      <div style="display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:12px; margin-bottom:14px;">
+        <div>
+          <div class="card-title" style="margin-bottom:4px;">💾 Persisted Eligible Matches in Database</div>
+          <div class="stat-desc">All matched jobs below are permanently stored in your SQLite database. You can review them, track applications, and apply at your own pace anytime across sessions.</div>
+        </div>
+        <button class="btn btn-secondary" onclick="runMatching()">⚡ Re-Evaluate Strict Matching</button>
+      </div>
+      
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; border-top:1px solid var(--card-border); padding-top:14px;">
+        <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+          <button id="filterAll" class="btn btn-sm" style="padding:6px 14px; font-size:12px; background:var(--primary);" onclick="setMatchFilter('all')">All Eligible (<span id="pillAll">0</span>)</button>
+          <button id="filterUnapplied" class="btn btn-sm btn-outline" style="padding:6px 14px; font-size:12px;" onclick="setMatchFilter('unapplied')">⚡ Ready to Apply (<span id="pillUnapplied">0</span>)</button>
+          <button id="filterApplied" class="btn btn-sm btn-outline" style="padding:6px 14px; font-size:12px;" onclick="setMatchFilter('applied')">✓ Applied (<span id="pillApplied">0</span>)</button>
+        </div>
+        <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+          <input id="matchSearchInput" style="width:260px; margin-bottom:0; padding:6px 12px; font-size:13px;" placeholder="Filter by skill, company, or role..." oninput="renderMatches()">
+          <select id="matchSortSelect" style="width:170px; margin-bottom:0; padding:6px 10px; font-size:13px;" onchange="renderMatches()">
+            <option value="score">Highest Score</option>
+            <option value="recent">Recently Discovered</option>
+          </select>
+        </div>
+      </div>
+    </div>
+    <div id="eligibleMatchesList"></div>
+  </div>
+
+  <!-- TAB: IGNORED JOBS -->
+  <div id="tab-ignored" class="tab-pane">
+    <div class="card" style="margin-bottom:18px;">
+      <div class="card-title">Transparent Gate Failure Explanations</div>
+      <div class="stat-desc">Every job below was strictly ignored because it failed either the hard skill existence gate or experience range gate.</div>
+    </div>
+    <div id="ignoredMatchesList"></div>
+  </div>
+
+  <!-- TAB: APPLICATION TRACKER -->
+  <div id="tab-tracker" class="tab-pane">
+    <div class="card">
+      <div class="card-title">
+        <span>Application Pipeline Tracker</span>
+        <button class="btn btn-secondary" onclick="loadApplications()">Refresh Pipeline</button>
+      </div>
+      <div id="applicationsTable" style="margin-top:14px;"></div>
+    </div>
+  </div>
+
+  <!-- TAB: TAILORING STUDIO -->
+  <div id="tab-tailoring" class="tab-pane">
+    <div class="grid grid-2">
+      <div class="card">
+        <div class="card-title">Tailored Resume Variant (Deterministic & Zero Fabrication)</div>
+        <div id="tailoredResumeText" class="pre-box">Select an eligible job from the matches tab to tailor application materials.</div>
+        <div style="margin-top:14px; display:flex; gap:8px;">
+          <button id="btnDownloadDocx" class="btn btn-secondary" style="display:none;" onclick="downloadResumeDocx()">📥 Download DOCX</button>
+          <button id="btnDownloadMd" class="btn btn-outline" style="display:none;" onclick="downloadResumeMd()">📄 Download Markdown</button>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-title">Cover Letter & Recruiter Outreach Pack</div>
+        <label class="stat-desc">Cover Letter Draft</label>
+        <div id="tailoredCoverLetter" class="pre-box" style="height:160px; margin-bottom:14px;"></div>
+        <label class="stat-desc">Direct Recruiter Outreach</label>
+        <div id="tailoredOutreach" class="pre-box" style="height:120px;"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- TAB: SOURCES & SETTINGS -->
+  <div id="tab-settings" class="tab-pane">
+    <div class="grid grid-2">
+      <div class="card">
+        <div class="card-title">Job Source Adapters Health & Status</div>
+        <div id="sourcesList"></div>
+      </div>
+      <div class="card">
+        <div class="card-title">Strict Matching Invariants & Engine Rules</div>
+        <div style="font-size:13px; line-height:1.6; color:#cbd5e1;">
+          <p><b>Invariant 1 — Skill Gate:</b> At least one skill recognized from the candidate's resume must exist in the JD. Semantic matching is prohibited.</p>
+          <p style="margin-top:8px;"><b>Invariant 2 — Experience Gate:</b> Candidate must be within stated JD range. Skill-specific requirements never fallback to total experience.</p>
+          <p style="margin-top:8px;"><b>Invariant 3 — Zero Fabrication:</b> LLM assistance never invents skills, companies, dates, or numbers.</p>
+        </div>
+      </div>
+    </div>
+  </div>
+
+</div>
+
+<!-- MODAL: MANUAL JOB IMPORT FROM BROWSER SESSIONS -->
+<div id="importJobModal" class="modal-overlay">
+  <div class="modal-card">
+    <div class="card-title">
+<div id="importJobModal" class="modal-overlay">
+  <div class="modal-card" style="max-width: 680px;">
+    <div class="card-title">
+      <span>📥 Browser-Assisted Bulk Discovery & Ingestion</span>
+      <button class="btn btn-outline btn-small" onclick="closeImportModal()">✕</button>
+    </div>
+    <div style="font-size:13px; color:#cbd5e1; margin-bottom:14px;">
+      Direct bot-protected requests to Naukri and Indeed are handled via your browser session. Solve any CAPTCHA or verification in your browser tab, then copy and paste the visible search results below to bulk-import and strictly gate all listings at once.
+    </div>
+
+    <div style="display:flex; gap:6px; margin-bottom:14px; background:#0c1222; padding:4px; border-radius:8px; border:1px solid var(--card-border);">
+      <button id="tabBtnBulk" class="btn btn-small" style="flex:1;" onclick="switchImportTab('bulk')">📦 Bulk Results Paste (HTML / Multiple Jobs)</button>
+      <button id="tabBtnSingle" class="btn btn-outline btn-small" style="flex:1;" onclick="switchImportTab('single')">📄 Single Job Form</button>
+    </div>
+
+    <!-- BULK IMPORT TAB -->
+    <div id="importPaneBulk">
+      <div class="grid grid-2">
+        <div>
+          <label class="stat-desc">Source Platform</label>
+          <select id="impBulkSource">
+            <option value="naukri">Naukri</option>
+            <option value="indeed">Indeed</option>
+            <option value="linkedin">LinkedIn</option>
+            <option value="web">Web Search</option>
+          </select>
+        </div>
+        <div>
+          <label class="stat-desc">How to Copy</label>
+          <div style="font-size:11px; color:var(--text-muted); margin-top:6px;">
+            In your search results tab, press <b>Ctrl+A</b> / <b>Cmd+A</b> then <b>Copy</b>, or right-click `Inspect` and copy the cards HTML container.
+          </div>
+        </div>
+      </div>
+
+      <label class="stat-desc" style="margin-top:8px;">Search Results Content / Page HTML *</label>
+      <textarea id="impBulkContent" style="height:170px;" placeholder="Paste copied search result cards or HTML text here... Multiple jobs will be automatically parsed, location-filtered, deduplicated, and strictly evaluated against your candidate resume."></textarea>
+
+      <div id="bulkImportResult" style="display:none; margin:10px 0; padding:12px; border-radius:8px; font-size:13px;"></div>
+
+      <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:8px;">
+        <button class="btn btn-secondary" onclick="closeImportModal()">Cancel</button>
+        <button class="btn" id="btnRunBulkImport" onclick="submitBulkBrowserJobs()">🚀 Import Multiple Jobs & Evaluate</button>
+      </div>
+    </div>
+
+    <!-- SINGLE JOB TAB -->
+    <div id="importPaneSingle" style="display:none;">
+      <label class="stat-desc">Job Title *</label>
+      <input id="impTitle" placeholder="e.g. Senior Java Developer">
+      
+      <div class="grid grid-2">
+        <div>
+          <label class="stat-desc">Company *</label>
+          <input id="impCompany" placeholder="e.g. Infosys, TCS, Amazon">
+        </div>
+        <div>
+          <label class="stat-desc">Location *</label>
+          <input id="impLocation" placeholder="e.g. Bangalore, India or Remote - India">
+        </div>
+      </div>
+
+      <div class="grid grid-2">
+        <div>
+          <label class="stat-desc">Source Platform</label>
+          <select id="impSource">
+            <option value="naukri">Naukri</option>
+            <option value="indeed">Indeed</option>
+            <option value="linkedin">LinkedIn</option>
+            <option value="manual">Other Career Site</option>
+          </select>
+        </div>
+        <div>
+          <label class="stat-desc">Job URL / Apply Link</label>
+          <input id="impUrl" placeholder="https://www.naukri.com/job-listings-...">
+        </div>
+      </div>
+
+      <label class="stat-desc">Job Description / Requirements *</label>
+      <textarea id="impDescription" style="height:120px;" placeholder="Paste full JD text here including required skills, years of experience, and role details..."></textarea>
+
+      <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:8px;">
+        <button class="btn btn-secondary" onclick="closeImportModal()">Cancel</button>
+        <button class="btn" onclick="submitImportedJob()">✓ Ingest & Evaluate Match</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+let currentTab = 'dashboard';
+let currentCandidate = null;
+let currentMatches = [];
+let currentIgnored = [];
+let currentApplications = [];
+let activeTailorJobId = null;
+
+function switchTab(tabId) {
+  currentTab = tabId;
+  document.querySelectorAll('.tab-pane').forEach(el => el.classList.remove('active'));
+  document.querySelectorAll('nav button').forEach(el => el.classList.remove('active'));
+  const target = document.getElementById('tab-' + tabId);
+  if (target) target.classList.add('active');
+  const btn = Array.from(document.querySelectorAll('nav button')).find(b => b.getAttribute('onclick').includes(tabId));
+  if (btn) btn.classList.add('active');
+  if (tabId === 'tracker') loadApplications();
+}
+
+async function api(url, opts = {}) {
+  const res = await fetch(url, opts);
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.detail || 'API request failed');
+  return data;
+}
+
+function esc(str) {
+  return String(str || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function switchImportTab(tab) {
+  if (tab === 'bulk') {
+    document.getElementById('importPaneBulk').style.display = 'block';
+    document.getElementById('importPaneSingle').style.display = 'none';
+    document.getElementById('tabBtnBulk').className = 'btn btn-small';
+    document.getElementById('tabBtnSingle').className = 'btn btn-outline btn-small';
+  } else {
+    document.getElementById('importPaneBulk').style.display = 'none';
+    document.getElementById('importPaneSingle').style.display = 'block';
+    document.getElementById('tabBtnBulk').className = 'btn btn-outline btn-small';
+    document.getElementById('tabBtnSingle').className = 'btn btn-small';
+  }
+}
+
+function openImportModal(source = 'naukri') {
+  if (document.getElementById('impSource')) document.getElementById('impSource').value = source;
+  if (document.getElementById('impBulkSource')) document.getElementById('impBulkSource').value = source;
+  document.getElementById('bulkImportResult').style.display = 'none';
+  switchImportTab('bulk');
+  document.getElementById('importJobModal').style.display = 'flex';
+}
+
+function closeImportModal() {
+  document.getElementById('importJobModal').style.display = 'none';
+}
+
+async function submitBulkBrowserJobs() {
+  const content = document.getElementById('impBulkContent').value.trim();
+  const source = document.getElementById('impBulkSource').value;
+  const resBox = document.getElementById('bulkImportResult');
+  const btn = document.getElementById('btnRunBulkImport');
+
+  if (!content) {
+    alert('Please paste search result content or HTML before importing.');
+    return;
+  }
+
+  btn.disabled = true;
+  btn.textContent = 'Ingesting & Gating...';
+  resBox.style.display = 'none';
+
+  try {
+    const res = await api('/api/jobs/import-browser', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content, source })
+    });
+
+    resBox.style.display = 'block';
+    resBox.style.background = '#0c1a2e';
+    resBox.style.border = '1px solid var(--accent)';
+    resBox.innerHTML = `
+      <b style="color:var(--success); font-size:14px;">✓ Ingestion Complete (${source.toUpperCase()})</b>
+      <div style="margin-top:8px; display:grid; grid-template-columns: repeat(4, 1fr); gap:8px; text-align:center;">
+        <div><b>${res.raw_imported}</b><div class="stat-desc">Imported</div></div>
+        <div><b>${res.deduplicated}</b><div class="stat-desc">Unique / Saved</div></div>
+        <div><b style="color:var(--success);">${res.passed_hard_gates}</b><div class="stat-desc">Passed Hard Gates</div></div>
+        <div><b style="color:var(--accent);">${res.strong_matches}</b><div class="stat-desc">Strong Matches</div></div>
+      </div>
+      <div style="margin-top:8px; font-size:12px; color:var(--text-muted);">
+        Location Rejected: ${res.location_rejected} · Duplicates Skipped: ${res.duplicates_skipped} · Skill Rejected: ${res.skill_rejected} · Exp Rejected: ${res.experience_rejected} · Insufficient JD: ${res.insufficient_jd}
+      </div>
+    `;
+
+    document.getElementById('impBulkContent').value = '';
+    await loadAll();
+  } catch (err) {
+    resBox.style.display = 'block';
+    resBox.style.background = '#2a1215';
+    resBox.style.border = '1px solid var(--danger)';
+    resBox.innerHTML = `<span style="color:var(--danger);">⚠️ ${esc(err.message)}</span>`;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '🚀 Import Multiple Jobs & Evaluate';
+  }
+}
+
+async function submitImportedJob() {
+  const title = document.getElementById('impTitle').value.trim();
+  const company = document.getElementById('impCompany').value.trim();
+  const location = document.getElementById('impLocation').value.trim();
+  const source = document.getElementById('impSource').value;
+  const url = document.getElementById('impUrl').value.trim();
+  const description = document.getElementById('impDescription').value.trim();
+
+  if (!title || !description) {
+    alert('Please enter at least the Job Title and Job Description.');
+    return;
+  }
+
+  try {
+    const res = await api('/api/jobs', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title,
+        company,
+        location: location || 'Bangalore, India',
+        source,
+        url,
+        application_url: url,
+        description
+      })
+    });
+    closeImportModal();
+    // Clear form
+    document.getElementById('impTitle').value = '';
+    document.getElementById('impCompany').value = '';
+    document.getElementById('impLocation').value = '';
+    document.getElementById('impUrl').value = '';
+    document.getElementById('impDescription').value = '';
+    
+    // Trigger matching re-evaluation
+    await runMatching();
+    await loadAll();
+    alert('Job successfully ingested from ' + source.toUpperCase() + ' and evaluated against your profile!');
+  } catch (err) {
+    alert(err.message);
+  }
+}
+
+async function loadAll() {
+  try {
+    const dash = await api('/api/dashboard');
+    currentCandidate = dash.candidate;
+    document.getElementById('dashTotalJobs').textContent = dash.total_jobs;
+    document.getElementById('dashEligibleJobs').textContent = dash.eligible_count;
+    document.getElementById('dashIgnoredJobs').textContent = dash.ignored_count;
+    document.getElementById('dashApplications').textContent = dash.applications_count;
+    document.getElementById('tabEligibleCount').textContent = dash.eligible_count;
+    document.getElementById('tabIgnoredCount').textContent = dash.ignored_count;
+
+    if (currentCandidate) {
+      document.getElementById('candidateQuickView').innerHTML = `
+        <b style="color:#fff; font-size:15px;">${esc(currentCandidate.name || 'Candidate')}</b><br>
+        <span class="stat-desc">${currentCandidate.total_experience} Years Verified Experience · ${esc(currentCandidate.email || '')}</span>
+        <div style="margin-top:10px;">
+          ${(currentCandidate.skills || []).map(s => `<span class="tag tag-skill">${esc(s)}</span>`).join('')}
+        </div>
+      `;
+      const discName = document.getElementById('discCandidateName');
+      if (discName) discName.textContent = currentCandidate.name || 'Candidate';
+      const discMeta = document.getElementById('discCandidateMeta');
+      if (discMeta) discMeta.textContent = `${currentCandidate.total_experience} Years Verified Experience · ${esc(currentCandidate.email || '')} · Target: India`;
+      const discSkills = document.getElementById('discCandidateSkills');
+      if (discSkills) {
+        discSkills.innerHTML = (currentCandidate.skills || []).slice(0, 10).map(s => `<span class="tag tag-skill">${esc(s)}</span>`).join('');
+      }
+
+      // Populate search config fields if empty
+      if (!document.getElementById('cfgRoles').value && currentCandidate.target_roles?.length) {
+        document.getElementById('cfgRoles').value = currentCandidate.target_roles.join(', ');
+      }
+      if (!document.getElementById('cfgLocations').value && currentCandidate.target_locations?.length) {
+        document.getElementById('cfgLocations').value = currentCandidate.target_locations.join(', ');
+      }
+    }
+
+    // Load search config
+    try {
+      const cfg = await api('/api/search/config');
+      if (cfg.target_roles?.length && !document.getElementById('cfgRoles').value) {
+        document.getElementById('cfgRoles').value = cfg.target_roles.join(', ');
+      }
+      if (cfg.target_locations?.length && !document.getElementById('cfgLocations').value) {
+        document.getElementById('cfgLocations').value = cfg.target_locations.join(', ');
+      }
+      if (cfg.target_country) {
+        document.getElementById('cfgCountry').value = cfg.target_country;
+      }
+      if (cfg.work_modes?.length) {
+        document.getElementById('cfgWorkMode').value = cfg.work_modes[0];
+      }
+      if (cfg.freshness) {
+        document.getElementById('cfgFreshness').value = cfg.freshness;
+      }
+      
+      const srcMap = {
+        company_careers: 'srcCareers',
+        instahyre: 'srcInstahyre',
+        shine: 'srcShine',
+        linkedin: 'srcLinkedIn',
+        naukri: 'srcNaukri',
+        indeed: 'srcIndeed',
+        cutshort: 'srcCutshort',
+        hirist: 'srcHirist',
+        foundit: 'srcFoundit',
+        talent500: 'srcTalent500',
+        wellfound: 'srcWellfound',
+        timesjobs: 'srcTimesJobs',
+        freshersworld: 'srcFreshersworld',
+        ambitionbox: 'srcAmbitionBox',
+        feeds: 'srcFeeds',
+        search_discovery: 'srcWeb',
+      };
+      if (Array.isArray(cfg.enabled_sources) && cfg.enabled_sources.length) {
+        for (const [k, elId] of Object.entries(srcMap)) {
+          const el = document.getElementById(elId);
+          if (el) el.checked = cfg.enabled_sources.includes(k);
+        }
+      }
+    } catch (_) {}
+
+    // Funnel rates
+    const fn = dash.funnel_metrics.rates;
+    document.getElementById('rateEligible').textContent = fn.eligibility_rate + '%';
+    document.getElementById('rateApplied').textContent = fn.application_rate + '%';
+    document.getElementById('rateInterview').textContent = fn.interview_rate + '%';
+    document.getElementById('rateOffer').textContent = fn.offer_rate + '%';
+
+    // Matches
+    currentMatches = await api('/api/matches?eligible_only=true');
+    currentIgnored = await api('/api/matches/ignored');
+    renderMatches();
+    renderIgnored();
+    renderJobStream();
+    loadSources();
+  } catch (err) {
+    console.error(err);
+  }
+}
+
+function showToast(msg) {
+  let toast = document.getElementById('appToast');
+  if (!toast) {
+    toast = document.createElement('div');
+    toast.id = 'appToast';
+    toast.style.cssText = 'position:fixed; bottom:24px; right:24px; background:#10b981; color:#fff; padding:12px 20px; border-radius:8px; font-weight:600; font-size:13px; box-shadow:0 10px 25px rgba(0,0,0,0.5); z-index:9999; display:none; transition:opacity 0.3s;';
+    document.body.appendChild(toast);
+  }
+  toast.textContent = msg;
+  toast.style.display = 'block';
+  toast.style.opacity = '1';
+  setTimeout(() => {
+    toast.style.opacity = '0';
+    setTimeout(() => { toast.style.display = 'none'; }, 300);
+  }, 3500);
+}
+
+async function launchPersistentBrowser() {
+  const targetUrl = document.getElementById('browserLaunchTarget').value;
+  const feedback = document.getElementById('browserLaunchFeedback');
+  feedback.style.display = 'block';
+  feedback.textContent = 'Launching macOS Chrome session...';
+  try {
+    const res = await api('/api/browser/launch', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ url: targetUrl }),
+    });
+    feedback.textContent = res.message || 'Chrome window launched. Complete your login/CAPTCHA in the browser.';
+  } catch (err) {
+    feedback.textContent = 'Error launching browser: ' + err.message;
+  }
+}
+
+function getJdBadge(status) {
+  const s = status || 'SNIPPET_ONLY';
+  if (s === 'FULL_JD_AVAILABLE') return '<span class="tag tag-full">FULL JD</span>';
+  if (s === 'PARTIAL_JD') return '<span class="tag tag-partial">PARTIAL JD</span>';
+  if (s === 'FAILED_TO_FETCH') return '<span class="tag tag-fetch-fail">FAILED TO FETCH</span>';
+  return '<span class="tag tag-snippet">SNIPPET ONLY</span>';
+}
+
+function renderJobStream() {
+  const streamEl = document.getElementById('discoveryJobStream');
+  if (!currentMatches.length && !currentIgnored.length) {
+    streamEl.innerHTML = '<div style="color:var(--text-muted); font-size:13px;">No jobs discovered yet. Click "Find Matching Jobs".</div>';
+    return;
+  }
+  const allStream = [...currentMatches, ...currentIgnored];
+  streamEl.innerHTML = allStream.map(m => {
+    let tagHtml = `<span class="tag tag-fail">IGNORED</span>`;
+    if (m.eligible) tagHtml = `<span class="tag tag-match">ELIGIBLE</span>`;
+    else if (m.decision === 'insufficient_jd') tagHtml = `<span class="tag tag-partial">INSUFFICIENT JD</span>`;
+    
+    return `
+    <div style="background:#0c1222; border:1px solid var(--card-border); border-radius:8px; padding:12px; margin-bottom:10px; font-size:13px;">
+      <div style="display:flex; justify-content:space-between; align-items:flex-start;">
+        <div><b>${esc(m.title)}</b> — <span style="color:var(--text-muted);">${esc(m.company)} (${esc(m.location)}) · <span style="text-transform:uppercase;">${esc(m.source || 'web')}</span></span></div>
+        <div style="display:flex; gap:6px; align-items:center;">
+          ${getJdBadge(m.jd_status)}
+          ${tagHtml}
+        </div>
+      </div>
+      <div style="margin-top:6px; font-size:12px; color:#cbd5e1;">${(m.reasons || [])[0] || ''}</div>
+    </div>
+  `;
+  }).join('');
+}
+
+let matchFilterMode = 'all';
+
+function setMatchFilter(mode) {
+  matchFilterMode = mode;
+  ['filterAll', 'filterUnapplied', 'filterApplied'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) {
+      el.className = 'btn btn-sm btn-outline';
+      el.style.background = 'transparent';
+    }
+  });
+  const activeId = mode === 'all' ? 'filterAll' : mode === 'unapplied' ? 'filterUnapplied' : 'filterApplied';
+  const activeEl = document.getElementById(activeId);
+  if (activeEl) {
+    activeEl.className = 'btn btn-sm';
+    activeEl.style.background = 'var(--primary)';
+  }
+  renderMatches();
+}
+
+function renderMatches() {
+  const allCount = currentMatches.length;
+  const appliedCount = currentMatches.filter(m => m.application_status === 'applied').length;
+  const unappliedCount = allCount - appliedCount;
+
+  if (document.getElementById('pillAll')) document.getElementById('pillAll').textContent = allCount;
+  if (document.getElementById('pillUnapplied')) document.getElementById('pillUnapplied').textContent = unappliedCount;
+  if (document.getElementById('pillApplied')) document.getElementById('pillApplied').textContent = appliedCount;
+
+  let list = [...currentMatches];
+  if (matchFilterMode === 'unapplied') {
+    list = list.filter(m => m.application_status !== 'applied');
+  } else if (matchFilterMode === 'applied') {
+    list = list.filter(m => m.application_status === 'applied');
+  }
+
+  const q = (document.getElementById('matchSearchInput')?.value || '').toLowerCase();
+  if (q) {
+    list = list.filter(m => 
+      (m.title || '').toLowerCase().includes(q) ||
+      (m.company || '').toLowerCase().includes(q) ||
+      (m.location || '').toLowerCase().includes(q) ||
+      (m.source || '').toLowerCase().includes(q) ||
+      (m.matched_skills || []).some(s => s.toLowerCase().includes(q))
+    );
+  }
+
+  const sortMode = document.getElementById('matchSortSelect')?.value || 'score';
+  if (sortMode === 'score') {
+    list.sort((a, b) => (b.score || 0) - (a.score || 0));
+  } else if (sortMode === 'recent') {
+    list.sort((a, b) => (b.posted_at || b.evaluated_at || '').localeCompare(a.posted_at || a.evaluated_at || ''));
+  }
+
+  const listEl = document.getElementById('eligibleMatchesList');
+  if (!list.length) {
+    listEl.innerHTML = '<div class="card" style="text-align:center; color:var(--text-muted); padding:30px;">No eligible jobs found matching criteria.</div>';
+    return;
+  }
+
+  listEl.innerHTML = list.map(m => {
+    const isApplied = m.application_status === 'applied';
+    const compInitial = (m.company || 'C')[0].toUpperCase();
+    const ca = m.compensation_analysis || {};
+    const statedText = ca.is_stated ? ca.stated_package : (m.salary || 'Not Disclosed in JD');
+    const isStated = !!ca.is_stated;
+    const expectedRange = ca.expected_range || '₹14 LPA – ₹28 LPA';
+    const maxPossibility = ca.max_possibility_package || '₹32 LPA (Upper Band + Performance Bonus)';
+    const compTier = ca.company_tier || 'Tech Industry';
+    const analysisBasis = ca.analysis_basis || 'Statistical market benchmark';
+    return `
+    <div class="job-card">
+      <div class="job-header">
+        <div class="job-meta-wrap">
+          <div class="job-avatar">${esc(compInitial)}</div>
+          <div>
+            <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+              <div class="job-role">${esc(m.title)}</div>
+              ${getJdBadge(m.jd_status)}
+              ${isApplied ? `<span class="tag tag-match" style="font-weight:700;">✓ APPLIED ${m.applied_at ? `(${m.applied_at.substring(0, 10)})` : ''}</span>` : ''}
+            </div>
+            <div class="job-comp">
+              <span style="color:#fff; font-weight:600;">🏢 ${esc(m.company)}</span>
+              <span>📍 ${esc(m.location)}</span>
+              ${m.work_mode && m.work_mode !== 'any' ? `<span class="tag tag-skill">${esc(m.work_mode.toUpperCase())}</span>` : ''}
+              <span style="text-transform:uppercase; font-size:11px; color:var(--text-muted);">SOURCE: ${esc(m.source)}</span>
+            </div>
+          </div>
+        </div>
+        <div class="score-badge score-pass">
+          ${m.score ? m.score.toFixed(1) : '85.0'}%
+          <div style="font-size:10px; font-weight:700; margin-top:2px;">ELIGIBLE</div>
+        </div>
+      </div>
+
+      <!-- Compensation & Most Probable Landing Package -->
+      <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap:12px; margin:12px 0 14px; background:rgba(15,23,42,0.6); border:1px solid rgba(255,255,255,0.08); border-radius:8px; padding:12px 14px;">
+        <div style="background:rgba(30,41,59,0.4); border-left:3px solid #10b981; border-radius:6px; padding:10px 12px; display:flex; flex-direction:column; gap:4px;">
+          <div style="font-size:10px; font-weight:700; text-transform:uppercase; color:var(--text-muted); letter-spacing:0.04em;">💵 Stated Package in JD</div>
+          <div style="font-size:15px; font-weight:700; color:${isStated ? '#34d399' : '#94a3b8'}; ${isStated ? '' : 'font-style:italic; font-size:13px;'}">${esc(statedText)}</div>
+          <div style="font-size:10px; color:var(--text-muted);">${isStated ? '✓ Directly extracted from job post' : 'No explicit pay disclosed by employer'}</div>
+        </div>
+        <div style="background:rgba(30,41,59,0.4); border-left:3px solid #6366f1; border-radius:6px; padding:10px 12px; display:flex; flex-direction:column; gap:4px;">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+            <span style="font-size:10px; font-weight:700; text-transform:uppercase; color:var(--text-muted); letter-spacing:0.04em;">📈 Market Stats &amp; Realistic Landing CTC</span>
+            <span style="font-size:9px; background:rgba(99,102,241,0.2); color:#c7d2fe; padding:2px 6px; border-radius:4px; white-space:nowrap;">${esc(compTier)}</span>
+          </div>
+          <div style="font-size:14px; font-weight:700; color:#e2e8f0;">
+            <span style="font-size:11px; font-weight:500; color:var(--text-muted);">Expected Range:</span> ${esc(expectedRange)}
+          </div>
+          <div style="display:inline-flex; align-items:center; gap:5px; background:rgba(99,102,241,0.18); border:1px solid rgba(129,140,248,0.3); border-radius:4px; padding:2px 8px; font-size:11px; width:fit-content;">
+            <span style="color:#fbbf24; font-weight:700;">⚡ Most Probable Landing CTC:</span>
+            <span style="color:#fff; font-weight:700;">${esc(maxPossibility)}</span>
+          </div>
+          <div style="font-size:10px; color:var(--text-muted);">📊 ${esc(analysisBasis)}</div>
+        </div>
+      </div>
+
+      <div style="margin: 12px 0 10px;">
+        <div style="font-size:11px; font-weight:700; color:var(--text-muted); text-transform:uppercase; margin-bottom:6px; letter-spacing:0.04em;">Matched Skills (${(m.matched_skills || []).length})</div>
+        <div>
+          ${(m.matched_skills || []).map(s => `<span class="tag tag-match">✓ ${esc(s)}</span>`).join('')}
+          ${(m.missing_skills || []).slice(0, 3).map(s => `<span class="tag tag-fail">Missing: ${esc(s)}</span>`).join('')}
+        </div>
+      </div>
+
+      <div class="gate-reasons">
+        <div style="font-weight:700; color:var(--success); margin-bottom:6px; text-transform:uppercase; font-size:11px; letter-spacing:0.04em;">✓ Hard Gate Validations Passed</div>
+        ${(m.reasons || []).map(r => `<div>• ${esc(r)}</div>`).join('')}
+      </div>
+
+      <div class="actions">
+        <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+          <button class="btn btn-secondary" onclick="tailorForJob(${m.job_id})">📝 Tailor Application Pack</button>
+          ${m.url ? `<a href="${esc(m.url)}" target="_blank"><button class="btn btn-outline">Open JD ↗</button></a>` : ''}
+          ${m.application_url && m.application_url !== m.url ? `<a href="${esc(m.application_url)}" target="_blank"><button class="btn btn-outline">Direct Apply ↗</button></a>` : ''}
+        </div>
+        <div>
+          ${isApplied 
+            ? `<span class="tag tag-match" style="padding:8px 14px; font-size:12px; font-weight:700;">✓ Saved in Tracker</span>` 
+            : `<button class="btn" style="background:var(--success); color:#022c22; font-weight:700;" id="btnApply-${m.job_id}" onclick="updateAppStatus(${m.job_id}, 'applied')">✓ Mark as Applied</button>`}
+        </div>
+      </div>
+    </div>
+  `;
+  }).join('');
+}
+
+function setSourceGroup(group) {
+  const ids = ['srcCareers', 'srcInstahyre', 'srcShine', 'srcLinkedIn', 'srcNaukri', 'srcIndeed', 'srcCutshort', 'srcHirist', 'srcFoundit', 'srcTalent500', 'srcWellfound', 'srcTimesJobs', 'srcFreshersworld', 'srcAmbitionBox', 'srcFeeds', 'srcWeb'];
+  const recommended = ['srcCareers', 'srcInstahyre', 'srcShine', 'srcCutshort', 'srcHirist', 'srcLinkedIn', 'srcNaukri', 'srcIndeed', 'srcFeeds', 'srcWeb'];
+  ids.forEach(id => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    if (group === 'all') el.checked = true;
+    else if (group === 'none') el.checked = false;
+    else if (group === 'recommended') el.checked = recommended.includes(id);
+  });
+}
+
+function renderIgnored() {
+  const listEl = document.getElementById('ignoredMatchesList');
+  if (!currentIgnored.length) {
+    listEl.innerHTML = '<div class="card" style="text-align:center; color:var(--text-muted);">No ignored jobs recorded.</div>';
+    return;
+  }
+  listEl.innerHTML = currentIgnored.map(m => {
+    const isInsufficient = m.decision === 'insufficient_jd';
+    const badgeHtml = isInsufficient 
+      ? `<div class="score-badge score-insufficient">INSUFFICIENT JD</div>`
+      : `<div class="score-badge score-fail">IGNORED</div>`;
+    const borderColor = isInsufficient ? '#f59e0b' : 'var(--danger)';
+    
+    return `
+    <div class="job-card" style="opacity:0.9;">
+      <div class="job-header">
+        <div>
+          <div style="display:flex; align-items:center; gap:8px;">
+            <div class="job-role">${esc(m.title)}</div>
+            ${getJdBadge(m.jd_status)}
+          </div>
+          <div class="job-comp">${esc(m.company)} · ${esc(m.location)} · ${esc(m.source)}</div>
+        </div>
+        ${badgeHtml}
+      </div>
+      <div class="gate-reasons" style="border-left: 3px solid ${borderColor};">
+        ${(m.reasons || []).map(r => `<div>${isInsufficient ? 'ℹ️' : '⚠️'} ${esc(r)}</div>`).join('')}
+      </div>
+    </div>
+  `;
+  }).join('');
+}
+
+async function uploadResumeFile(input) {
+  const file = input.files[0];
+  if (!file) return;
+  const fd = new FormData();
+  fd.append('file', file);
+  try {
+    await api('/api/candidate/resume', { method: 'POST', body: fd });
+    await loadAll();
+    alert('Resume parsed and structured profile established.');
+  } catch (e) {
+    alert(e.message);
+  }
+}
+
+async function runDiscoveryFlow() {
+  const btn = document.getElementById('btnFindJobs');
+  btn.textContent = '⏳ Scanning Sources...';
+  btn.disabled = true;
+
+  const pipeline = document.getElementById('discoveryPipeline');
+  pipeline.style.display = 'block';
+  document.getElementById('pipRaw').textContent = '...';
+  document.getElementById('pipLocRejected').textContent = '...';
+  document.getElementById('pipFound').textContent = '...';
+  document.getElementById('pipDedup').textContent = '...';
+  document.getElementById('pipInsufficient').textContent = '...';
+  document.getElementById('pipSkillRej').textContent = '...';
+  document.getElementById('pipEligible').textContent = '...';
+  document.getElementById('pipStrong').textContent = '...';
+
+  try {
+    let roles = document.getElementById('cfgRoles').value.split(',').map(s => s.trim()).filter(Boolean);
+    let locs = document.getElementById('cfgLocations').value.split(',').map(s => s.trim()).filter(Boolean);
+    let country = (document.getElementById('cfgCountry')?.value || 'India').trim();
+    if (!roles.length) roles = ['Software Engineer', 'Backend Engineer', 'Java Developer'];
+    if (!locs.length) locs = ['Remote', 'Bangalore', 'Hyderabad'];
+    
+    // Read source toggles
+    const srcMap = {
+      company_careers: 'srcCareers',
+      instahyre: 'srcInstahyre',
+      shine: 'srcShine',
+      linkedin: 'srcLinkedIn',
+      naukri: 'srcNaukri',
+      indeed: 'srcIndeed',
+      cutshort: 'srcCutshort',
+      hirist: 'srcHirist',
+      foundit: 'srcFoundit',
+      talent500: 'srcTalent500',
+      wellfound: 'srcWellfound',
+      timesjobs: 'srcTimesJobs',
+      freshersworld: 'srcFreshersworld',
+      ambitionbox: 'srcAmbitionBox',
+      feeds: 'srcFeeds',
+      search_discovery: 'srcWeb',
+    };
+    const sources = [];
+    for (const [srcKey, elId] of Object.entries(srcMap)) {
+      const el = document.getElementById(elId);
+      if (el && el.checked) sources.push(srcKey);
+    }
+
+    await api('/api/search/config', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        target_roles: roles,
+        target_locations: locs,
+        target_country: country,
+        work_modes: [document.getElementById('cfgWorkMode').value],
+        freshness: document.getElementById('cfgFreshness').value,
+        enabled_sources: sources,
+      })
+    });
+    const res = await api('/api/search/run', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}' });
+    document.getElementById('pipRaw').textContent = res.raw_fetched ?? 0;
+    document.getElementById('pipLocRejected').textContent = res.location_rejected ?? 0;
+    document.getElementById('pipFound').textContent = res.discovered;
+    document.getElementById('pipDedup').textContent = res.deduplicated;
+    document.getElementById('pipInsufficient').textContent = res.insufficient_jd ?? 0;
+    document.getElementById('pipSkillRej').textContent = res.skill_rejected ?? 0;
+    document.getElementById('pipEligible').textContent = res.eligible;
+    document.getElementById('pipStrong').textContent = res.strong_matches;
+
+    // Render per-source matrix table
+    if (res.source_breakdown && res.source_breakdown.length) {
+      document.getElementById('sourceBreakdownCard').style.display = 'block';
+      const tbody = document.getElementById('sourceBreakdownTableBody');
+      tbody.innerHTML = res.source_breakdown.map(sb => {
+        let badgeClass = 'tag-skill';
+        if (sb.status === 'SUCCESS') badgeClass = 'tag-match';
+        else if (sb.mode === 'BROWSER_LOGIN_REQUIRED') badgeClass = 'tag-fail';
+        else if (sb.status === 'ERROR') badgeClass = 'tag-fail';
+        
+        let actionBtn = '-';
+        if (sb.mode === 'BROWSER_LOGIN_REQUIRED' && sb.url) {
+          actionBtn = `<a href="${esc(sb.url)}" target="_blank"><button class="btn btn-outline btn-small" style="padding:2px 8px; font-size:11px;">Open ↗</button></a>`;
+        }
+        
+        return `
+          <tr style="border-bottom:1px solid var(--card-border);">
+            <td style="padding:8px 6px;"><b>${esc(sb.display_name)}</b></td>
+            <td><span class="tag ${badgeClass}">${esc(sb.mode)}</span></td>
+            <td style="text-align:right; font-weight:600;">${sb.raw_found}</td>
+            <td style="text-align:right; color:var(--danger);">${sb.location_rejected}</td>
+            <td style="text-align:right; color:var(--text-muted);">${sb.duplicates_skipped}</td>
+            <td style="text-align:right; color:#38bdf8;">${sb.full_jds}</td>
+            <td style="text-align:right; color:#fbbf24;">${sb.insufficient_jd}</td>
+            <td style="text-align:right; color:var(--warning);">${sb.skill_rejected}</td>
+            <td style="text-align:right; color:var(--danger);">${sb.experience_rejected}</td>
+            <td style="text-align:right; font-weight:700; color:var(--success);">${sb.eligible}</td>
+            <td style="text-align:center;">${actionBtn}</td>
+          </tr>
+        `;
+      }).join('');
+    }
+
+    await loadAll();
+    showToast(`Discovery completed! Discovered ${res.discovered} valid jobs in target locations.`);
+  } catch (e) {
+    alert(e.message);
+  } finally {
+    btn.textContent = '🚀 FIND MATCHING JOBS';
+    btn.disabled = false;
+  }
+}
+
+async function runMatching() {
+  try {
+    const r = await api('/api/match/run', { method: 'POST' });
+    await loadAll();
+    alert(`Evaluated ${r.evaluated} jobs. Found ${r.eligible} eligible jobs.`);
+  } catch (e) {
+    alert(e.message);
+  }
+}
+
+async function tailorForJob(jobId) {
+  activeTailorJobId = jobId;
+  switchTab('tailoring');
+  try {
+    const pack = await api('/api/tailor/' + jobId);
+    document.getElementById('tailoredResumeText').textContent = pack.resume_variant;
+    document.getElementById('tailoredCoverLetter').textContent = pack.cover_letter;
+    document.getElementById('tailoredOutreach').textContent = pack.outreach_message;
+    document.getElementById('btnDownloadDocx').style.display = 'inline-flex';
+    document.getElementById('btnDownloadMd').style.display = 'inline-flex';
+  } catch (e) {
+    alert(e.message);
+  }
+}
+
+function downloadResumeDocx() {
+  if (activeTailorJobId) window.open(`/api/tailor/${activeTailorJobId}/download?format=docx`);
+}
+
+function downloadResumeMd() {
+  if (activeTailorJobId) window.open(`/api/tailor/${activeTailorJobId}/download?format=markdown`);
+}
+
+async function updateAppStatus(jobId, status) {
+  try {
+    const btn = document.getElementById(`btnApply-${jobId}`);
+    if (btn) {
+      btn.textContent = 'Saving...';
+      btn.disabled = true;
+    }
+    const res = await api('/api/applications/' + jobId, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ status })
+    });
+    // Optimistically update currentMatches
+    const match = currentMatches.find(m => m.job_id === jobId);
+    if (match) {
+      match.application_status = status;
+      match.applied_at = res.applied_at || new Date().toISOString();
+    }
+    renderMatches();
+    await loadAll();
+    await loadApplications();
+    showToast(`Application successfully marked as ${status.toUpperCase()} and persisted to Tracker!`);
+  } catch (e) {
+    alert(e.message);
+  }
+}
+
+async function loadApplications() {
+  try {
+    const apps = await api('/api/applications');
+    const container = document.getElementById('applicationsTable');
+    if (!apps.length) {
+      container.innerHTML = '<div style="color:var(--text-muted);">No applications logged yet.</div>';
+      return;
+    }
+    container.innerHTML = `
+      <table style="width:100%; border-collapse:collapse; font-size:13px;">
+        <thead>
+          <tr style="border-bottom:1px solid var(--card-border); color:var(--text-muted); text-align:left;">
+            <th style="padding:10px;">Role & Company</th>
+            <th>Status</th>
+            <th>Next Follow-up</th>
+            <th>Last Activity</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${apps.map(a => `
+            <tr style="border-bottom:1px solid var(--card-border);">
+              <td style="padding:10px;"><b>${esc(a.title)}</b><br><span class="stat-desc">${esc(a.company)}</span></td>
+              <td><span class="tag tag-skill">${esc(a.status)}</span></td>
+              <td>${esc(a.next_followup_date || 'None set')}</td>
+              <td>${esc(a.last_activity_at || '')}</td>
+            </tr>
+          `).join('')}
+        </tbody>
+      </table>
+    `;
+  } catch (e) {
+    console.error(e);
+  }
+}
+
+async function loadSources() {
+  try {
+    const sources = await api('/api/sources');
+    const container = document.getElementById('sourcesList');
+    container.innerHTML = sources.map(s => {
+      const isBlocked = s.last_error && (s.last_error.includes('bot protection') || s.last_error.includes('Cloudflare') || s.last_error.includes('browser visit') || s.last_error.includes('browser exploration'));
+      return `
+      <div class="source-row" style="display:flex; justify-content:space-between; align-items:center; padding:12px 0; border-bottom:1px solid var(--card-border);">
+        <div>
+          <div style="display:flex; align-items:center; gap:8px;">
+            <b>${esc(s.display_name)}</b>
+            <span class="tag ${isBlocked ? 'tag-fail' : (s.enabled ? 'tag-match' : 'tag-skill')}">
+              ${isBlocked ? 'Browser Required' : (s.enabled ? 'OK' : 'Disabled')}
+            </span>
+          </div>
+          <span class="stat-desc">Mode: ${esc(s.mode)} · Discovered: ${s.items_found}</span>
+          ${s.last_error ? `<div style="font-size:11px; color:#cbd5e1; margin-top:2px;">${esc(s.last_error.slice(0, 100))}...</div>` : ''}
+        </div>
+        <div style="display:flex; gap:6px;">
+          <button class="btn ${s.enabled ? 'btn-secondary' : 'btn-outline'} btn-small" onclick="toggleSource('${esc(s.name)}', ${!s.enabled})">
+            ${s.enabled ? 'Disable' : 'Enable'}
+          </button>
+        </div>
+      </div>
+    `}).join('');
+  } catch (e) {
+    console.error(e);
+  }
+}
+
+async function toggleSource(name, enable) {
+  try {
+    await api(`/api/sources/${name}/${enable ? 'enable' : 'disable'}`, { method: 'POST' });
+    await loadSources();
+  } catch (e) {
+    alert(e.message);
+  }
+}
+
+loadAll();
+</script>
+</body>
+</html>

@@ -1,0 +1,32 @@
+[
+  {
+    "external_id": "sample-1",
+    "title": "Java Backend Engineer",
+    "company": "Example Corp",
+    "location": "Hyderabad",
+    "url": "https://example.com/jobs/java-backend",
+    "source": "sample",
+    "posted_at": "2026-09-01",
+    "description": "We are looking for a backend engineer with 3-5 years of experience using Java, Spring Boot, and Kafka."
+  },
+  {
+    "external_id": "sample-2",
+    "title": "Python Developer",
+    "company": "Example Corp",
+    "location": "Bengaluru",
+    "url": "https://example.com/jobs/python",
+    "source": "sample",
+    "posted_at": "2026-09-01",
+    "description": "We need 2-4 years of experience with Python and Django."
+  },
+  {
+    "external_id": "sample-3",
+    "title": "Senior Java Engineer",
+    "company": "Example Corp",
+    "location": "Remote",
+    "url": "https://example.com/jobs/senior-java",
+    "source": "sample",
+    "posted_at": "2026-09-01",
+    "description": "Requires 6-8 years experience with Java and microservices."
+  }
+]

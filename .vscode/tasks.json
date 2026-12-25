@@ -1,0 +1,49 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Start AI Job Agent (Full Stack: Backend + React UI)",
+      "type": "shell",
+      "command": "${workspaceFolder}/run_dev.sh",
+      "isBackground": true,
+      "problemMatcher": [],
+      "presentation": {
+        "reveal": "always",
+        "panel": "new"
+      },
+      "group": {
+        "kind": "build",
+        "isDefault": true
+      }
+    },
+    {
+      "label": "Build React Frontend",
+      "type": "shell",
+      "command": "npm --prefix ${workspaceFolder}/frontend run build",
+      "problemMatcher": [],
+      "presentation": {
+        "reveal": "silent"
+      }
+    },
+    {
+      "label": "Start Vite Dev Server",
+      "type": "shell",
+      "command": "npm --prefix ${workspaceFolder}/frontend run dev",
+      "problemMatcher": [],
+      "presentation": {
+        "reveal": "always",
+        "panel": "new"
+      }
+    },
+    {
+      "label": "Start Scheduled Discovery",
+      "type": "shell",
+      "command": "${workspaceFolder}/bin/job-agent schedule --interval 180",
+      "problemMatcher": [],
+      "presentation": {
+        "reveal": "always",
+        "panel": "new"
+      }
+    }
+  ]
+}

@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+set -e
+
+# Resolve repository root even when invoked via symlink
+TARGET="${BASH_SOURCE[0]}"
+while [ -h "$TARGET" ]; do
+    DIR="$(cd -P "$(dirname "$TARGET")" && pwd)"
+    TARGET="$(readlink "$TARGET")"
+    [[ $TARGET != /* ]] && TARGET="$DIR/$TARGET"
+done
+ROOT_DIR="$(cd -P "$(dirname "$TARGET")/.." && pwd)"
+
+export PYTHONPATH="$ROOT_DIR:$PYTHONPATH"
+
+if [ -f "$ROOT_DIR/.venv/bin/python3" ]; then
+    exec "$ROOT_DIR/.venv/bin/python3" -m app.cli "$@"
+elif [ -f "$ROOT_DIR/.venv/bin/activate" ]; then
+    source "$ROOT_DIR/.venv/bin/activate"
+    exec python3 -m app.cli "$@"
+else
+    exec python3 -m app.cli "$@"
+fi

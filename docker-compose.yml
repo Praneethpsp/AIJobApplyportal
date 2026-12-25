@@ -1,0 +1,24 @@
+services:
+  job-agent:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: ai_job_shortlist_agent
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./data:/app/data
+    environment:
+      JOB_AGENT_DB: /app/data/job_agent.db
+      JOB_AGENT_MAX_UPLOAD_MB: 10
+      JOB_AGENT_REQUIRE_EXPERIENCE: "true"
+      JOB_AGENT_MIN_SKILL_MATCH: 1
+      SEARCH_INTERVAL_MINUTES: 180
+      BROWSER_AUTOMATION_ENABLED: "false"
+      NOTIFICATIONS_ENABLED: "false"
+      SOURCE_NAUKRI_ENABLED: "true"
+      SOURCE_LINKEDIN_ENABLED: "true"
+      SOURCE_INDEED_ENABLED: "true"
+      SOURCE_CAREER_PAGES_ENABLED: "true"
+      SOURCE_FEEDS_ENABLED: "true"
