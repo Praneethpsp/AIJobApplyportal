@@ -121,3 +121,26 @@ def find_job_content_mismatches(existing: Any, incoming: dict[str, Any]) -> list
         if canonicalize_url(str(_get(existing, url_field) or "")) != canonicalize_url(str(incoming.get(url_field) or "")):
             mismatched.append(url_field)
     return mismatched
+
+
+def matches_untrusted_core_identity_and_url(existing: Any, incoming: dict[str, Any]) -> bool:
+    """
+    Return True only when source, company, title, and normalized location agree AND
+    both stored and incoming URLs are non-empty and canonically equal.
+    """
+    from .deduplication import canonicalize_url
+
+    def _get(obj: Any, key: str) -> Any:
+        if isinstance(obj, dict):
+            return obj.get(key)
+        return obj[key]
+
+    for field in ("source", "company", "title"):
+        if normalize_identity_text(_get(existing, field)) != normalize_identity_text(incoming.get(field)):
+            return False
+    if normalize_identity_location(_get(existing, "location")) != normalize_identity_location(incoming.get("location")):
+        return False
+
+    stored_url = canonicalize_url(str(_get(existing, "url") or _get(existing, "application_url") or ""))
+    incoming_url = canonicalize_url(str(incoming.get("url") or incoming.get("application_url") or ""))
+    return bool(stored_url and incoming_url and stored_url == incoming_url)

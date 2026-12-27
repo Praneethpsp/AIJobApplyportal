@@ -258,6 +258,7 @@ def verify_job_availability(
     job: dict[str, Any],
     timeout: float = 4.0,
     skip_guest_api: bool = False,
+    unverified_status: str | None = "open",
 ) -> dict[str, Any]:
     """
     Verify live availability of a job posting.
@@ -265,6 +266,7 @@ def verify_job_availability(
     Treats network errors, timeouts, and rate limits (403/429/999) conservatively as non-fatal
     so valid open jobs are not falsely excluded, and engages shared cooldown on LinkedIn blocks.
     """
+    fallback_status = job.get("availability_status") or unverified_status
     closed_static, static_reason = detect_unavailable_from_job(job)
     if closed_static:
         return {
@@ -278,7 +280,7 @@ def verify_job_availability(
     if is_test_or_dummy_url(url):
         return {
             **job,
-            "availability_status": job.get("availability_status") or "open",
+            "availability_status": fallback_status,
             "closed_reason": job.get("closed_reason") or "",
         }
 
@@ -286,7 +288,7 @@ def verify_job_availability(
     if is_li and is_linkedin_in_cooldown():
         return {
             **job,
-            "availability_status": job.get("availability_status") or "open",
+            "availability_status": fallback_status,
             "closed_reason": job.get("closed_reason") or "",
         }
 
@@ -323,7 +325,7 @@ def verify_job_availability(
                 return {**job, "availability_status": "open", "closed_reason": ""}
             return {
                 **job,
-                "availability_status": job.get("availability_status") or "open",
+                "availability_status": fallback_status,
                 "closed_reason": job.get("closed_reason") or "",
             }
 
@@ -355,7 +357,7 @@ def verify_job_availability(
 
     return {
         **job,
-        "availability_status": job.get("availability_status") or "open",
+        "availability_status": fallback_status,
         "closed_reason": job.get("closed_reason") or "",
     }
 

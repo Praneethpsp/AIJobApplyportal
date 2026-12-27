@@ -120,6 +120,13 @@ def classify_jd_status(description: str) -> str:
     return "SNIPPET_ONLY"
 
 
+def _normalize_availability_status(value: Any) -> str | None:
+    if value is None:
+        return None
+    cleaned = str(value).strip().lower()
+    return cleaned or None
+
+
 def fetch_full_job_description(
     job: dict[str, Any],
     timeout: float = 6.0,
@@ -128,9 +135,11 @@ def fetch_full_job_description(
     """
     Attempts to fetch full canonical job description from job URL if description is only a snippet or partial.
     Also detects closed/expired/no-longer-accepting postings and sets `availability_status` & `closed_reason`.
+    Leaves `availability_status` unset (None) unless the source or live check explicitly confirms open/closed.
     """
     curr_desc = job.get("description", "")
     curr_status = job.get("jd_status") or classify_jd_status(curr_desc)
+    incoming_availability = _normalize_availability_status(job.get("availability_status"))
 
     # Check static closed indicators first
     static_closed, static_reason = detect_unavailable_from_job(job)
@@ -161,10 +170,13 @@ def fetch_full_job_description(
             "jd_status": "FULL_JD_AVAILABLE",
             "skills": skills,
             "experience_text": exp_text,
+            "availability_status": incoming_availability,
         }
-        if check_availability and not is_test_or_dummy_url(url) and not job.get("availability_status"):
+        if check_availability and not is_test_or_dummy_url(url) and not incoming_availability:
             if not (is_linkedin_url_or_source(url, source) and is_linkedin_in_cooldown()):
-                result_job = verify_job_availability(result_job, timeout=min(timeout, 4.0))
+                result_job = verify_job_availability(
+                    result_job, timeout=min(timeout, 4.0), unverified_status=None
+                )
         return result_job
 
     if not url or not url.startswith("http") or is_test_or_dummy_url(url):
@@ -172,7 +184,7 @@ def fetch_full_job_description(
             **job,
             "jd_status": curr_status,
             "skills": job.get("skills") or extract_skills(curr_desc),
-            "availability_status": job.get("availability_status") or "open",
+            "availability_status": incoming_availability,
             "closed_reason": job.get("closed_reason") or "",
         }
 
@@ -180,7 +192,7 @@ def fetch_full_job_description(
     ld_exp_fallback = ""
     ld_posted_at: str | None = None
     ld_salary = ""
-    availability_status = job.get("availability_status") or "open"
+    availability_status = incoming_availability
     closed_reason = job.get("closed_reason") or ""
 
     try:
@@ -213,11 +225,17 @@ def fetch_full_job_description(
                     elif is_linkedin_rate_limited(resp.status_code, str(resp.url)):
                         # Single main-URL availability check (skip re-hitting guest API) before tripping cooldown if blocked
                         checked = verify_job_availability(
-                            {**job, "url": url}, timeout=min(timeout, 4.0), skip_guest_api=True
+                            {**job, "url": url},
+                            timeout=min(timeout, 4.0),
+                            skip_guest_api=True,
+                            unverified_status=None,
                         )
                         if checked.get("availability_status") == "closed":
                             availability_status = "closed"
                             closed_reason = checked.get("closed_reason", "")
+                        elif checked.get("availability_status") == "open":
+                            availability_status = "open"
+                            closed_reason = ""
                         elif is_linkedin_rate_limited(resp.status_code, str(resp.url)):
                             record_linkedin_rate_limit(resp.status_code, resp.headers, "linkedin_jd_fetch")
                 elif is_linkedin_rate_limited(resp.status_code, str(resp.url)):
@@ -231,6 +249,9 @@ def fetch_full_job_description(
                         desc_nodes = tree.xpath("//section//text()")
                     if desc_nodes:
                         fetched_text = " ".join(" ".join(desc_nodes).split())
+                        if check_availability and fetched_text:
+                            availability_status = "open"
+                            closed_reason = ""
 
         # 2. Greenhouse ATS Detail API
         elif "greenhouse.io" in url or source == "company_careers":
@@ -243,10 +264,15 @@ def fetch_full_job_description(
                     availability_status = "closed"
                     closed_reason = f"Greenhouse job posting is no longer available (HTTP {resp.status_code})."
                 elif resp.status_code == 200:
-                    raw_content = resp.json().get("content", "")
-                    if raw_content:
-                        tree = html.fromstring(f"<div>{raw_content}</div>")
-                        fetched_text = " ".join(" ".join(tree.xpath("//text()")).split())
+                    payload = resp.json()
+                    if isinstance(payload, dict):
+                        if check_availability:
+                            availability_status = "open"
+                            closed_reason = ""
+                        raw_content = payload.get("content", "")
+                        if raw_content:
+                            tree = html.fromstring(f"<div>{raw_content}</div>")
+                            fetched_text = " ".join(" ".join(tree.xpath("//text()")).split())
             else:
                 resp = httpx.get(url, headers=HEADERS, timeout=timeout, follow_redirects=True)
                 if check_availability:
@@ -260,6 +286,9 @@ def fetch_full_job_description(
                     tree = html.fromstring(resp.text)
                     texts = tree.xpath('//div[contains(@id, "content")]//text()') or tree.xpath('//main//text()') or tree.xpath('//body//text()')
                     fetched_text = " ".join(" ".join(texts).split())
+                    if check_availability and fetched_text:
+                        availability_status = "open"
+                        closed_reason = ""
 
         # 3. General Web / Feeds / Instahyre / Shine / Other
         else:
@@ -314,6 +343,9 @@ def fetch_full_job_description(
                             fetched_text = dom_text
                         if header_exp_hint and not extract_experience_requirement(fetched_text):
                             fetched_text = f"Experience required: {header_exp_hint}. {fetched_text}"
+                if check_availability and fetched_text:
+                    availability_status = "open"
+                    closed_reason = ""
 
     except Exception as exc:
         logger.info(f"Full JD fetch for '{job.get('title')}' at '{url}' encountered: {exc}")

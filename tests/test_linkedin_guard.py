@@ -107,14 +107,14 @@ def test_linkedin_fetcher_and_availability_short_circuit_during_cooldown():
         res1 = fetch_full_job_description(job1, check_availability=True)
         # Job 1 calls guest API once in fetcher, then falls back ONCE to main URL (skip_guest_api=True)
         assert m_get.call_count == 2
-        assert res1["availability_status"] == "open"
+        assert res1["availability_status"] is None
         assert is_linkedin_in_cooldown() is True
 
         # Job 2 must make ZERO requests to LinkedIn during active cooldown
         res2 = fetch_full_job_description(job2, check_availability=True)
         avail2 = verify_job_availability(job2)
         assert m_get.call_count == 2
-        assert res2["availability_status"] == "open"
+        assert res2["availability_status"] is None
         assert avail2["availability_status"] == "open"
 
 

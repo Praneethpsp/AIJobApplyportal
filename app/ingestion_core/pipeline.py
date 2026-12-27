@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Any
 
-from ..deduplication import slugify
+from ..deduplication import canonicalize_url, slugify
 from ..parsing import extract_experience_requirement
 from ..portal_config import get_fx_rates_to_inr
 from ..salary_estimator import normalize_company_name, parse_stated_range
@@ -569,41 +569,82 @@ def score_and_filter_jobs(
     return kept, dropped, telemetry
 
 
+def _has_same_source_distinct_identity(existing: CanonicalJob, incoming: CanonicalJob) -> bool:
+    inc_src = (incoming.source_id or "").strip().lower()
+    if not inc_src:
+        return False
+    inc_ext = (incoming.external_job_id or "").strip()
+    inc_url = canonicalize_url(incoming.apply_url or incoming.source_url or "")
+
+    for s in existing.sources:
+        s_portal = str(s.get("portal") or "").strip().lower()
+        if s_portal != inc_src:
+            continue
+        s_ext = str(s.get("external_job_id") or "").strip()
+        s_url = canonicalize_url(str(s.get("apply_url") or ""))
+        if s_ext and inc_ext and s_ext != inc_ext:
+            return True
+        if s_url and inc_url and s_url != inc_url:
+            return True
+
+    existing_src = (existing.source_id or "").strip().lower()
+    if existing_src == inc_src:
+        ex_ext = (existing.external_job_id or "").strip()
+        ex_url = canonicalize_url(existing.apply_url or existing.source_url or "")
+        if ex_ext and inc_ext and ex_ext != inc_ext:
+            return True
+        if ex_url and inc_url and ex_url != inc_url:
+            return True
+    return False
+
+
 def deduplicate_across_portals(jobs: list[CanonicalJob]) -> tuple[list[CanonicalJob], int]:
-    merged_map: dict[str, CanonicalJob] = {}
+    buckets: dict[str, list[CanonicalJob]] = {}
+    unique_jobs: list[CanonicalJob] = []
     duplicates_merged = 0
 
     for job in jobs:
-        existing = merged_map.get(job.canonical_key)
-        if existing is None:
-            merged_map[job.canonical_key] = job
+        candidates = buckets.get(job.canonical_key)
+        match: CanonicalJob | None = None
+        if candidates:
+            for existing in candidates:
+                if not _has_same_source_distinct_identity(existing, job):
+                    match = existing
+                    break
+
+        if match is None:
+            buckets.setdefault(job.canonical_key, []).append(job)
+            unique_jobs.append(job)
             continue
 
         duplicates_merged += 1
-        seen_pairs = {(s.get("portal"), s.get("apply_url")) for s in existing.sources}
+        seen_pairs = {
+            (s.get("portal"), canonicalize_url(str(s.get("apply_url") or "")))
+            for s in match.sources
+        }
         for s in job.sources:
-            pair = (s.get("portal"), s.get("apply_url"))
+            pair = (s.get("portal"), canonicalize_url(str(s.get("apply_url") or "")))
             if pair not in seen_pairs:
-                existing.sources.append(s)
+                match.sources.append(s)
                 seen_pairs.add(pair)
 
-        if not existing.salary_disclosed and job.salary_disclosed:
-            existing.salary_min_inr = job.salary_min_inr
-            existing.salary_max_inr = job.salary_max_inr
-            existing.salary_currency = job.salary_currency
-            existing.salary_disclosed = True
-            existing.raw_salary_text = job.raw_salary_text
-            existing.ctc_bucket = job.ctc_bucket
-        if len(job.description) > len(existing.description):
-            existing.description = job.description
-        if job.relevance_score > existing.relevance_score:
-            existing.relevance_score = job.relevance_score
-        if job.filter_decision == "keep" and existing.filter_decision != "keep":
-            existing.filter_decision = "keep"
-            existing.drop_reason = None
-        existing.skills = sorted(set(existing.skills) | set(job.skills))
+        if not match.salary_disclosed and job.salary_disclosed:
+            match.salary_min_inr = job.salary_min_inr
+            match.salary_max_inr = job.salary_max_inr
+            match.salary_currency = job.salary_currency
+            match.salary_disclosed = True
+            match.raw_salary_text = job.raw_salary_text
+            match.ctc_bucket = job.ctc_bucket
+        if len(job.description) > len(match.description):
+            match.description = job.description
+        if job.relevance_score > match.relevance_score:
+            match.relevance_score = job.relevance_score
+        if job.filter_decision == "keep" and match.filter_decision != "keep":
+            match.filter_decision = "keep"
+            match.drop_reason = None
+        match.skills = sorted(set(match.skills) | set(job.skills))
 
-    return list(merged_map.values()), duplicates_merged
+    return unique_jobs, duplicates_merged
 
 
 def to_legacy_job_dict(cj: CanonicalJob) -> dict[str, Any]:
