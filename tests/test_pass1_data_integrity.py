@@ -830,11 +830,12 @@ def test_f08_challenge_or_login_wall_does_not_reopen_closed_job_and_jobposting_r
             }, check_availability=True)
             assert enriched_full["availability_status"] is None
 
-    # 2. Genuine HTTP 200 JSON-LD JobPosting page DOES confirm "open" and reopens cleanly
+    # 2. Genuine HTTP 200 JSON-LD JobPosting page with an inline "Sign in to apply" CTA DOES confirm "open" and reopens cleanly (F-20)
     live_ld_json = json.dumps({
         "@context": "https://schema.org",
         "@type": "JobPosting",
         "title": "Platform Engineer",
+        "validThrough": "2099-12-31",
         "description": (
             "<p>We are hiring a Platform Engineer to design Kubernetes clusters, "
             "CI/CD automation, observability pipelines, and scalable Python services "
@@ -845,7 +846,7 @@ def test_f08_challenge_or_login_wall_does_not_reopen_closed_job_and_jobposting_r
     open_html = (
         f'<html><head><title>Platform Engineer - GateLabs</title>'
         f'<script type="application/ld+json">{live_ld_json}</script></head>'
-        f'<body><main>Platform Engineer at GateLabs</main></body></html>'
+        f'<body><main>Platform Engineer at GateLabs <button>Sign in to apply</button></main></body></html>'
     )
     resp_open = MagicMock(status_code=200, text=open_html, url="https://www.shine.com/jobs/platform-engineer/445566")
     with patch("app.fetcher.httpx.get", return_value=resp_open):
@@ -861,6 +862,151 @@ def test_f08_challenge_or_login_wall_does_not_reopen_closed_job_and_jobposting_r
     assert reopened_enriched["availability_status"] == "open"
     upsert_job_detailed({**reopened_enriched, EXTERNAL_ID_TRUST_KEY: IdentityTrust.VERIFIED_NATIVE.value})
     reopened = get_job(job_id)
+    assert reopened["availability_status"] == "open"
+    assert reopened["closed_reason"] == ""
+
+
+def test_f08_f20_five_non_open_200_pages_stay_closed_and_inline_signin_reopens(isolated_db: Path):
+    shine_closed = upsert_job_detailed({
+        "external_id": "shine-f08-99",
+        "source": "shine",
+        "title": "Backend Engineer",
+        "company": "StrictLabs",
+        "location": "Bengaluru",
+        "url": "https://www.shine.com/jobs/backend-engineer/99",
+        "description": "Original closed JD.",
+        "availability_status": "closed",
+        "closed_reason": "Closed via prior HTTP 404.",
+        EXTERNAL_ID_TRUST_KEY: IdentityTrust.VERIFIED_NATIVE.value,
+    })
+    li_closed = upsert_job_detailed({
+        "external_id": "linkedin-12349999",
+        "source": "linkedin",
+        "title": "Backend Engineer",
+        "company": "StrictLabs",
+        "location": "Bengaluru",
+        "url": "https://www.linkedin.com/jobs/view/backend-engineer-12349999",
+        "description": "Original closed LinkedIn JD.",
+        "availability_status": "closed",
+        "closed_reason": "Closed via prior LinkedIn check.",
+        EXTERNAL_ID_TRUST_KEY: IdentityTrust.VERIFIED_NATIVE.value,
+    })
+
+    careers_index_html = (
+        "<html><head><title>Careers at StrictLabs</title></head><body><main>"
+        "Explore open roles across engineering, product, and design. "
+        "We offer competitive benefits, remote flexibility, and great growth opportunities for all teams. "
+        "Browse all positions and requirements in Bengaluru, Hyderabad, and Pune."
+        "</main></body></html>"
+    )
+    company_home_html = (
+        "<html><head><title>StrictLabs - Enterprise Cloud Platform</title></head><body><main>"
+        "Welcome to StrictLabs. We build resilient enterprise software and developer experience tools. "
+        "Learn more about our platform, customer stories, leadership team, and global offices today."
+        "</main></body></html>"
+    )
+    soft_404_html = (
+        "<html><head><title>Oops - StrictLabs</title></head><body><main>"
+        "We could not locate the specific page you were looking for. "
+        "Please return to the main directory to browse active roles, team updates, and company news. "
+        "Our support team is available if you have questions about requirements or accessibility."
+        "</main></body></html>"
+    )
+    expired_ld_json = json.dumps({
+        "@context": "https://schema.org",
+        "@type": "JobPosting",
+        "title": "Backend Engineer",
+        "validThrough": "2020-01-15",
+        "description": (
+            "<p>Backend Engineer working with Python, FastAPI, PostgreSQL, and Kubernetes "
+            "on high-throughput distributed APIs and cloud platform infrastructure.</p>"
+        ),
+    })
+    expired_jobposting_html = (
+        f'<html><head><title>Backend Engineer - StrictLabs</title>'
+        f'<script type="application/ld+json">{expired_ld_json}</script></head>'
+        f'<body><main>Backend Engineer at StrictLabs</main></body></html>'
+    )
+    linkedin_without_markup_html = (
+        "<html><head><title>Backend Engineer | LinkedIn</title></head><body><section>"
+        '<div class="description">Generic description block without show-more-less-html__markup container '
+        "and with plenty of text mentioning Python and cloud systems engineering experience.</div>"
+        "</section></body></html>"
+    )
+
+    cases = [
+        ("careers_index", shine_closed["job_id"], "shine-f08-99", "shine", "https://www.shine.com/jobs/backend-engineer/99", careers_index_html, "Closed via prior HTTP 404."),
+        ("company_home", shine_closed["job_id"], "shine-f08-99", "shine", "https://www.shine.com/jobs/backend-engineer/99", company_home_html, "Closed via prior HTTP 404."),
+        ("soft_404", shine_closed["job_id"], "shine-f08-99", "shine", "https://www.shine.com/jobs/backend-engineer/99", soft_404_html, "Closed via prior HTTP 404."),
+        ("expired_jobposting", shine_closed["job_id"], "shine-f08-99", "shine", "https://www.shine.com/jobs/backend-engineer/99", expired_jobposting_html, "Closed via prior HTTP 404."),
+        ("linkedin_no_markup", li_closed["job_id"], "linkedin-12349999", "linkedin", "https://www.linkedin.com/jobs/view/backend-engineer-12349999", linkedin_without_markup_html, "Closed via prior LinkedIn check."),
+    ]
+    for label, job_id, ext_id, src, url, body_html, expected_reason in cases:
+        resp = MagicMock(status_code=200, text=body_html, url=url)
+        with patch("app.fetcher.httpx.get", return_value=resp), patch("app.availability.httpx.get", return_value=resp):
+            # Snippet path
+            enriched_snippet = fetch_full_job_description({
+                "external_id": ext_id,
+                "source": src,
+                "title": "Backend Engineer",
+                "company": "StrictLabs",
+                "location": "Bengaluru",
+                "url": url,
+                "description": "Short snippet.",
+            }, check_availability=True)
+            assert enriched_snippet["availability_status"] is None, f"{label} snippet should stay None"
+            upsert_job_detailed({**enriched_snippet, EXTERNAL_ID_TRUST_KEY: IdentityTrust.VERIFIED_NATIVE.value})
+            stored_s = get_job(job_id)
+            assert stored_s["availability_status"] == "closed", f"{label} snippet reopened closed job"
+            assert stored_s["closed_reason"] == expected_reason
+
+            # Full-JD path
+            enriched_full = fetch_full_job_description({
+                "external_id": ext_id,
+                "source": src,
+                "title": "Backend Engineer",
+                "company": "StrictLabs",
+                "location": "Bengaluru",
+                "url": url,
+                "jd_status": "FULL_JD_AVAILABLE",
+                "description": "Detailed backend engineering description covering APIs and cloud. " * 8,
+            }, check_availability=True)
+            assert enriched_full["availability_status"] is None, f"{label} full JD should stay None"
+            upsert_job_detailed({**enriched_full, EXTERNAL_ID_TRUST_KEY: IdentityTrust.VERIFIED_NATIVE.value})
+            stored_f = get_job(job_id)
+            assert stored_f["availability_status"] == "closed", f"{label} full JD reopened closed job"
+            assert stored_f["closed_reason"] == expected_reason
+
+    # Valid non-expired JobPosting containing inline "Sign in to apply" CTA confirms open & reopens
+    valid_ld_json = json.dumps({
+        "@context": "https://schema.org",
+        "@type": "JobPosting",
+        "title": "Backend Engineer",
+        "validThrough": "2099-12-31T23:59:59Z",
+        "description": (
+            "<p>Build resilient Python microservices, REST APIs, and distributed pipelines "
+            "using PostgreSQL, Docker, and Kubernetes in production.</p>"
+        ),
+    })
+    valid_html = (
+        f'<html><head><title>Backend Engineer - StrictLabs</title>'
+        f'<script type="application/ld+json">{valid_ld_json}</script></head>'
+        f'<body><main>Backend Engineer <a href="#apply">Sign in to apply</a></main></body></html>'
+    )
+    resp_valid = MagicMock(status_code=200, text=valid_html, url="https://www.shine.com/jobs/backend-engineer/99")
+    with patch("app.fetcher.httpx.get", return_value=resp_valid):
+        reopen_res = fetch_full_job_description({
+            "external_id": "shine-f08-99",
+            "source": "shine",
+            "title": "Backend Engineer",
+            "company": "StrictLabs",
+            "location": "Bengaluru",
+            "url": "https://www.shine.com/jobs/backend-engineer/99",
+            "description": "Short snippet.",
+        }, check_availability=True)
+    assert reopen_res["availability_status"] == "open"
+    upsert_job_detailed({**reopen_res, EXTERNAL_ID_TRUST_KEY: IdentityTrust.VERIFIED_NATIVE.value})
+    reopened = get_job(shine_closed["job_id"])
     assert reopened["availability_status"] == "open"
     assert reopened["closed_reason"] == ""
 

@@ -4,6 +4,7 @@ import json
 import logging
 import re
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urlparse
 
@@ -255,7 +256,7 @@ def detect_unavailable_from_http(
     return False, ""
 
 
-_HARD_CHALLENGE_OR_LOGIN_RE = re.compile(
+_HARD_CHALLENGE_RE = re.compile(
     r"\b(?:"
     r"verify you are human"
     r"|please verify you are a human"
@@ -263,10 +264,6 @@ _HARD_CHALLENGE_OR_LOGIN_RE = re.compile(
     r"|enable javascript and cookies"
     r"|unusual traffic"
     r"|pardon our interruption"
-    r"|sign in to (?:continue|view|apply|your account)"
-    r"|log ?in to (?:continue|view|apply|your account)"
-    r"|please (?:sign|log) ?in"
-    r"|join (?:linkedin|now) to (?:view|apply|continue)"
     r"|authwall"
     r")\b",
     re.I,
@@ -278,30 +275,60 @@ _TITLE_OR_SHORT_CHALLENGE_RE = re.compile(
     r"|access denied"
     r"|request blocked"
     r"|captcha|recaptcha|hcaptcha"
-    r"|sign in|log ?in"
     r"|cloudflare"
     r")\b",
     re.I,
 )
-_JOB_CONTENT_SIGNAL_RE = re.compile(
+_LOGIN_TITLE_RE = re.compile(r"\b(?:sign in|log ?in)\b", re.I)
+_SOFT_LOGIN_WALL_RE = re.compile(
     r"\b(?:"
-    r"responsibilit(?:y|ies)"
-    r"|qualifications?"
-    r"|requirements?"
-    r"|skills?"
-    r"|experience"
-    r"|about the (?:role|job|position|team)"
-    r"|job description"
-    r"|what you(?:'ll| will) do"
-    r"|apply now"
-    r"|full[- ]time|part[- ]time|contract"
+    r"sign in to (?:continue|view|apply|your account)"
+    r"|log ?in to (?:continue|view|apply|your account)"
+    r"|please (?:sign|log) ?in"
+    r"|join (?:linkedin|now) to (?:view|apply|continue)"
     r")\b",
     re.I,
 )
 _LOGIN_WALL_URL_SEGMENTS = ("/authwall", "/uas/login", "/checkpoint/challenge", "/login", "/signin")
 
 
-def _has_job_posting_json_ld(body_text: str) -> bool:
+def _parse_iso_valid_through(raw_val: Any) -> tuple[datetime, bool] | None:
+    """Parse an ISO-8601 date or datetime into UTC; returns (dt_utc, is_date_only)."""
+    s = str(raw_val or "").strip()
+    if not s:
+        return None
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+        try:
+            dt = datetime.strptime(s, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+            return dt, True
+        except ValueError:
+            return None
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        else:
+            dt = dt.astimezone(timezone.utc)
+        return dt, False
+    except ValueError:
+        return None
+
+
+def _is_job_posting_valid(obj: dict[str, Any], now_utc: datetime) -> bool:
+    """Return False when a JobPosting JSON-LD object carries an expired or unparseable validThrough."""
+    raw_vt = obj.get("validThrough")
+    if raw_vt is None or str(raw_vt).strip() == "":
+        return True
+    parsed = _parse_iso_valid_through(raw_vt)
+    if parsed is None:
+        return False
+    vt_dt, is_date_only = parsed
+    if is_date_only:
+        return now_utc.date() <= vt_dt.date()
+    return now_utc <= vt_dt
+
+
+def _has_job_posting_json_ld(body_text: str, now_utc: datetime | None = None) -> bool:
     if not body_text:
         return False
     try:
@@ -309,12 +336,15 @@ def _has_job_posting_json_ld(body_text: str) -> bool:
     except Exception:
         return False
 
+    ref_now = now_utc or datetime.now(timezone.utc)
+
     def _walk(obj: Any) -> bool:
         if isinstance(obj, dict):
             typ = obj.get("@type")
             types = typ if isinstance(typ, list) else [typ]
             if any(str(t).lower() == "jobposting" for t in types if t):
-                return True
+                if _is_job_posting_valid(obj, ref_now):
+                    return True
             if "@graph" in obj:
                 return _walk(obj["@graph"])
         elif isinstance(obj, list):
@@ -340,9 +370,9 @@ def has_positive_job_evidence(
     final_url: str = "",
 ) -> bool:
     """
-    Return True only when an HTTP 200 response contains positive evidence of a live
-    job posting (structured JobPosting JSON-LD, LinkedIn/Instahyre active posting markup,
-    or substantial non-challenge job posting content) and is not a bot-check/login wall.
+    Return True only when an HTTP 200 response contains strict positive evidence of a live
+    job posting (non-expired JobPosting JSON-LD, Instahyre active posting flag, or LinkedIn's
+    own posting description container) and is not a bot-check/captcha/login-redirect wall.
     """
     if not body_text or not body_text.strip():
         return False
@@ -353,13 +383,16 @@ def has_positive_job_evidence(
             return False
 
     visible_text, page_title = extract_visible_text(body_text)
-    if _HARD_CHALLENGE_OR_LOGIN_RE.search(f"{page_title} {visible_text}"):
+
+    # F-20: Check hard bot-check/captcha/challenge walls first.
+    if _HARD_CHALLENGE_RE.search(f"{page_title} {visible_text}"):
         return False
     if page_title and _TITLE_OR_SHORT_CHALLENGE_RE.search(page_title):
         return False
     if len(visible_text) < 600 and _TITLE_OR_SHORT_CHALLENGE_RE.search(visible_text):
         return False
 
+    # F-20: Check structured positive evidence BEFORE soft inline login-CTA phrases.
     if _has_job_posting_json_ld(body_text):
         return True
 
@@ -369,36 +402,22 @@ def has_positive_job_evidence(
         if re.search(r'"is_active"\s*:\s*true\b', body_text, re.I):
             return True
 
+    # Soft login-wall / login-title checks apply when no structured positive evidence matched.
+    if page_title and _LOGIN_TITLE_RE.search(page_title):
+        return False
+    if _SOFT_LOGIN_WALL_RE.search(f"{page_title} {visible_text}"):
+        return False
+
+    # F-08: On LinkedIn, accept only the posting's own description container with non-trivial text.
     if "linkedin.com" in url_l or src_l == "linkedin":
         try:
             tree = html.fromstring(body_text)
-            desc_nodes = tree.xpath(
-                '//div[contains(@class, "show-more-less-html__markup")]//text() '
-                '| //div[contains(@class, "description")]//text()'
-            )
+            desc_nodes = tree.xpath('//div[contains(@class, "show-more-less-html__markup")]//text()')
             desc_text = " ".join(" ".join(desc_nodes).split())
-            if len(desc_text) >= 30:
+            if len(desc_text) >= 50:
                 return True
         except Exception:
             return False
-
-    if len(visible_text) >= 150 and _JOB_CONTENT_SIGNAL_RE.search(visible_text):
-        return True
-
-    try:
-        tree = html.fromstring(body_text)
-        for bad in tree.xpath("//script|//style|//noscript|//nav|//header|//footer"):
-            parent = bad.getparent()
-            if parent is not None:
-                parent.remove(bad)
-        container_nodes = tree.xpath(
-            '//article//text() | //main//text() | //div[contains(@class, "description")]//text()'
-        )
-        container_text = " ".join(" ".join(container_nodes).split())
-        if len(container_text) >= 120:
-            return True
-    except Exception:
-        return False
 
     return False
 
