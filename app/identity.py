@@ -143,4 +143,11 @@ def matches_untrusted_core_identity_and_url(existing: Any, incoming: dict[str, A
 
     stored_url = canonicalize_url(str(_get(existing, "url") or _get(existing, "application_url") or ""))
     incoming_url = canonicalize_url(str(incoming.get("url") or incoming.get("application_url") or ""))
-    return bool(stored_url and incoming_url and stored_url == incoming_url)
+    if not (stored_url and incoming_url and stored_url == incoming_url):
+        return False
+
+    stored_app_url = canonicalize_url(str(_get(existing, "application_url") or ""))
+    incoming_app_url = canonicalize_url(str(incoming.get("application_url") or ""))
+    if stored_app_url and incoming_app_url and stored_app_url != incoming_app_url:
+        return False
+    return True

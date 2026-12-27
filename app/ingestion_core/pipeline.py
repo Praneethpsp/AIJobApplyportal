@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Any
 
-from ..deduplication import canonicalize_url, slugify
+from ..deduplication import canonicalize_url, has_high_description_similarity, slugify
 from ..parsing import extract_experience_requirement
 from ..portal_config import get_fx_rates_to_inr
 from ..salary_estimator import normalize_company_name, parse_stated_range
@@ -569,54 +569,83 @@ def score_and_filter_jobs(
     return kept, dropped, telemetry
 
 
-def _has_same_source_distinct_identity(existing: CanonicalJob, incoming: CanonicalJob) -> bool:
-    inc_src = (incoming.source_id or "").strip().lower()
-    if not inc_src:
-        return False
-    inc_ext = (incoming.external_job_id or "").strip()
-    inc_url = canonicalize_url(incoming.apply_url or incoming.source_url or "")
+def _collect_canonical_identities(job: CanonicalJob) -> tuple[set[tuple[str, str]], set[tuple[str, str]]]:
+    id_pairs: set[tuple[str, str]] = set()
+    url_pairs: set[tuple[str, str]] = set()
 
-    for s in existing.sources:
+    src = (job.source_id or "").strip().lower()
+    ext = (job.external_job_id or "").strip()
+    canon_url = canonicalize_url(job.apply_url or job.source_url or "")
+    if src and ext:
+        id_pairs.add((src, ext))
+    if src and canon_url:
+        url_pairs.add((src, canon_url))
+
+    for s in job.sources:
         s_portal = str(s.get("portal") or "").strip().lower()
-        if s_portal != inc_src:
+        if not s_portal:
             continue
         s_ext = str(s.get("external_job_id") or "").strip()
         s_url = canonicalize_url(str(s.get("apply_url") or ""))
-        if s_ext and inc_ext and s_ext != inc_ext:
-            return True
-        if s_url and inc_url and s_url != inc_url:
-            return True
+        if s_ext:
+            id_pairs.add((s_portal, s_ext))
+        if s_url:
+            url_pairs.add((s_portal, s_url))
+    return id_pairs, url_pairs
 
-    existing_src = (existing.source_id or "").strip().lower()
-    if existing_src == inc_src:
-        ex_ext = (existing.external_job_id or "").strip()
-        ex_url = canonicalize_url(existing.apply_url or existing.source_url or "")
-        if ex_ext and inc_ext and ex_ext != inc_ext:
-            return True
-        if ex_url and inc_url and ex_url != inc_url:
-            return True
+
+def _has_same_source_conflict(
+    group_ids: set[tuple[str, str]],
+    group_urls: set[tuple[str, str]],
+    incoming_ids: set[tuple[str, str]],
+    incoming_urls: set[tuple[str, str]],
+) -> bool:
+    for inc_src, inc_ext in incoming_ids:
+        for ex_src, ex_ext in group_ids:
+            if ex_src == inc_src and ex_ext != inc_ext:
+                return True
+    for inc_src, inc_url in incoming_urls:
+        for ex_src, ex_url in group_urls:
+            if ex_src == inc_src and ex_url != inc_url:
+                return True
     return False
 
 
 def deduplicate_across_portals(jobs: list[CanonicalJob]) -> tuple[list[CanonicalJob], int]:
-    buckets: dict[str, list[CanonicalJob]] = {}
+    buckets: dict[str, list[int]] = {}
     unique_jobs: list[CanonicalJob] = []
+    group_ids: list[set[tuple[str, str]]] = []
+    group_urls: list[set[tuple[str, str]]] = []
     duplicates_merged = 0
 
     for job in jobs:
-        candidates = buckets.get(job.canonical_key)
-        match: CanonicalJob | None = None
-        if candidates:
-            for existing in candidates:
-                if not _has_same_source_distinct_identity(existing, job):
-                    match = existing
+        inc_ids, inc_urls = _collect_canonical_identities(job)
+        inc_canon_urls = {u for _p, u in inc_urls if u}
+        candidate_indices = buckets.get(job.canonical_key)
+        match_idx: int | None = None
+        if candidate_indices:
+            for idx in candidate_indices:
+                if _has_same_source_conflict(group_ids[idx], group_urls[idx], inc_ids, inc_urls):
+                    continue
+                existing = unique_jobs[idx]
+                existing_canon_urls = {u for _p, u in group_urls[idx] if u}
+                urls_match = bool(inc_canon_urls and existing_canon_urls and (inc_canon_urls & existing_canon_urls))
+                desc_similar = has_high_description_similarity(existing.description or "", job.description or "")
+                if urls_match or desc_similar:
+                    match_idx = idx
                     break
 
-        if match is None:
-            buckets.setdefault(job.canonical_key, []).append(job)
+        if match_idx is None:
+            new_idx = len(unique_jobs)
             unique_jobs.append(job)
+            group_ids.append(set(inc_ids))
+            group_urls.append(set(inc_urls))
+            buckets.setdefault(job.canonical_key, []).append(new_idx)
             continue
 
+        match = unique_jobs[match_idx]
+        group_ids[match_idx].update(inc_ids)
+        group_urls[match_idx].update(inc_urls)
         duplicates_merged += 1
         seen_pairs = {
             (s.get("portal"), canonicalize_url(str(s.get("apply_url") or "")))

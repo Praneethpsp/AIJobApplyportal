@@ -12,6 +12,7 @@ from lxml import html
 from .availability import (
     detect_unavailable_from_http,
     detect_unavailable_from_job,
+    has_positive_job_evidence,
     is_test_or_dummy_url,
     verify_job_availability,
 )
@@ -249,7 +250,7 @@ def fetch_full_job_description(
                         desc_nodes = tree.xpath("//section//text()")
                     if desc_nodes:
                         fetched_text = " ".join(" ".join(desc_nodes).split())
-                        if check_availability and fetched_text:
+                        if check_availability and has_positive_job_evidence(guest_api_url, "linkedin", resp.text, str(resp.url)):
                             availability_status = "open"
                             closed_reason = ""
 
@@ -265,7 +266,7 @@ def fetch_full_job_description(
                     closed_reason = f"Greenhouse job posting is no longer available (HTTP {resp.status_code})."
                 elif resp.status_code == 200:
                     payload = resp.json()
-                    if isinstance(payload, dict):
+                    if isinstance(payload, dict) and (payload.get("content") or (payload.get("id") and payload.get("title"))):
                         if check_availability:
                             availability_status = "open"
                             closed_reason = ""
@@ -286,7 +287,7 @@ def fetch_full_job_description(
                     tree = html.fromstring(resp.text)
                     texts = tree.xpath('//div[contains(@id, "content")]//text()') or tree.xpath('//main//text()') or tree.xpath('//body//text()')
                     fetched_text = " ".join(" ".join(texts).split())
-                    if check_availability and fetched_text:
+                    if check_availability and has_positive_job_evidence(url, source, resp.text, str(resp.url)):
                         availability_status = "open"
                         closed_reason = ""
 
@@ -343,7 +344,7 @@ def fetch_full_job_description(
                             fetched_text = dom_text
                         if header_exp_hint and not extract_experience_requirement(fetched_text):
                             fetched_text = f"Experience required: {header_exp_hint}. {fetched_text}"
-                if check_availability and fetched_text:
+                if check_availability and has_positive_job_evidence(url, source, resp.text, str(resp.url)):
                     availability_status = "open"
                     closed_reason = ""
 

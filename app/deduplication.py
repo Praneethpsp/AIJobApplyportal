@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import unicodedata
 from datetime import datetime, timezone
@@ -45,7 +46,6 @@ _TECH_TOKEN_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 _TRACKING_QUERY_PARAMS = frozenset({
     "ref",
-    "refid",
     "source",
     "trackingid",
     "fbclid",
@@ -99,8 +99,8 @@ def slugify(text: str) -> str:
 def canonicalize_url(url: str) -> str:
     """
     Normalize URL by strictly stripping tracking query parameters (utm_*, fbclid, gclid,
-    ref, refId, trackingId, source, spm, trk) and trailing slashes while preserving
-    route-like fragments (#/..., #!...) and distinct non-tracking identifiers (e.g. trackId, spm_id).
+    ref, trackingId, source, spm, trk) and trailing slashes while preserving route-like
+    fragments (#/..., #!...) and distinct non-tracking identifiers (e.g. refId, trackId, spm_id).
     """
     if not url:
         return ""
@@ -198,6 +198,36 @@ def generate_dedup_key(company: str, title: str, location: str, description: str
     return hashlib.sha256(canonical_key.encode("utf-8")).hexdigest()[:24]
 
 
+def has_high_description_similarity(desc_a: str, desc_b: str) -> bool:
+    """Return True when two non-empty job descriptions match closely via exact, SimHash, Jaccard, or containment."""
+    norm_a = re.sub(r"[^\w\s]", " ", normalize_text(desc_a or ""))
+    norm_b = re.sub(r"[^\w\s]", " ", normalize_text(desc_b or ""))
+    compact_a = " ".join(norm_a.split())
+    compact_b = " ".join(norm_b.split())
+    if not compact_a or not compact_b:
+        return False
+    if compact_a == compact_b:
+        return True
+    sh_a = compute_simhash(desc_a)
+    sh_b = compute_simhash(desc_b)
+    if sh_a and sh_b and simhash_similarity(sh_a, sh_b) >= CROSSLIST_SIMILARITY_THRESHOLD:
+        return True
+    tokens_a = set(compact_a.split())
+    tokens_b = set(compact_b.split())
+    if not tokens_a or not tokens_b:
+        return False
+    jaccard = len(tokens_a & tokens_b) / len(tokens_a | tokens_b)
+    if jaccard >= 0.65:
+        return True
+    short_t, long_t = (tokens_a, tokens_b) if len(tokens_a) <= len(tokens_b) else (tokens_b, tokens_a)
+    short_s, long_s = (compact_a, compact_b) if len(compact_a) <= len(compact_b) else (compact_b, compact_a)
+    if len(short_t) >= 12 and len(short_s) >= 60:
+        containment = len(short_t & long_t) / len(short_t)
+        if containment >= 0.90 and short_s in long_s:
+            return True
+    return False
+
+
 def deduplicate_jobs_detailed(
     jobs: list[dict[str, Any]],
     *,
@@ -229,10 +259,37 @@ def deduplicate_jobs_detailed(
     seen_by_dedup_key: dict[str, list[dict[str, Any]]] = {}
 
     unique_jobs: list[dict[str, Any]] = []
+    # Parallel side structure indexed by position in unique_jobs so no private keys leak onto output dicts.
+    kept_trusted_ids: list[set[tuple[str, str]]] = []
+    obj_to_kept_idx: dict[int, int] = {}
     exact_duplicate_count = 0
     conflict_details: list[dict[str, Any]] = []
     ambiguous_count = 0
     seen_ambiguous_keys: set[str] = set()
+
+    def _trusted_id_pair(rec: dict[str, Any]) -> tuple[str, str] | None:
+        if not is_trusted_identity(rec.get(EXTERNAL_ID_TRUST_KEY)):
+            return None
+        src = normalize_identity_text(rec.get("source"))
+        ext = str(rec.get("external_id") or "").strip()
+        if not src or not ext:
+            return None
+        return (src, ext)
+
+    def _append_kept(target_job: dict[str, Any]) -> None:
+        idx = len(unique_jobs)
+        unique_jobs.append(target_job)
+        pair = _trusted_id_pair(target_job)
+        kept_trusted_ids.append({pair} if pair is not None else set())
+        obj_to_kept_idx[id(target_job)] = idx
+
+    def _absorb_trusted_id(existing_job: dict[str, Any], incoming_job: dict[str, Any]) -> None:
+        idx = obj_to_kept_idx.get(id(existing_job))
+        if idx is None:
+            return
+        pair = _trusted_id_pair(incoming_job)
+        if pair is not None:
+            kept_trusted_ids[idx].add(pair)
 
     def _merge_source(existing_job: dict[str, Any], src: Any) -> None:
         if not src:
@@ -247,43 +304,17 @@ def deduplicate_jobs_detailed(
         )
 
     def _has_distinct_trusted_same_source_ids(a: dict[str, Any], b: dict[str, Any]) -> bool:
-        src_a = normalize_identity_text(a.get("source"))
-        src_b = normalize_identity_text(b.get("source"))
-        if not src_a or src_a != src_b:
+        inc_pair = _trusted_id_pair(b)
+        if inc_pair is None:
             return False
-        id_a = str(a.get("external_id") or "").strip()
-        id_b = str(b.get("external_id") or "").strip()
-        if not id_a or not id_b or id_a == id_b:
-            return False
-        trust_a = normalize_identity_trust(a.get(EXTERNAL_ID_TRUST_KEY))
-        trust_b = normalize_identity_trust(b.get(EXTERNAL_ID_TRUST_KEY))
-        return is_trusted_identity(trust_a) and is_trusted_identity(trust_b)
-
-    def _has_high_description_similarity(desc_a: str, desc_b: str) -> bool:
-        norm_a = re.sub(r"[^\w\s]", " ", normalize_text(desc_a or ""))
-        norm_b = re.sub(r"[^\w\s]", " ", normalize_text(desc_b or ""))
-        compact_a = " ".join(norm_a.split())
-        compact_b = " ".join(norm_b.split())
-        if not compact_a or not compact_b:
-            return False
-        if compact_a == compact_b:
-            return True
-        sh_a = compute_simhash(desc_a)
-        sh_b = compute_simhash(desc_b)
-        if sh_a and sh_b and simhash_similarity(sh_a, sh_b) >= CROSSLIST_SIMILARITY_THRESHOLD:
-            return True
-        tokens_a = set(compact_a.split())
-        tokens_b = set(compact_b.split())
-        if not tokens_a or not tokens_b:
-            return False
-        jaccard = len(tokens_a & tokens_b) / len(tokens_a | tokens_b)
-        if jaccard >= 0.65:
-            return True
-        short_t, long_t = (tokens_a, tokens_b) if len(tokens_a) <= len(tokens_b) else (tokens_b, tokens_a)
-        short_s, long_s = (compact_a, compact_b) if len(compact_a) <= len(compact_b) else (compact_b, compact_a)
-        if len(short_t) >= 12 and len(short_s) >= 60:
-            containment = len(short_t & long_t) / len(short_t)
-            if containment >= 0.90 and short_s in long_s:
+        inc_src, inc_ext = inc_pair
+        idx = obj_to_kept_idx.get(id(a))
+        tracked = set(kept_trusted_ids[idx]) if idx is not None else set()
+        ex_pair = _trusted_id_pair(a)
+        if ex_pair is not None:
+            tracked.add(ex_pair)
+        for ex_src, ex_ext in tracked:
+            if ex_src == inc_src and ex_ext != inc_ext:
                 return True
         return False
 
@@ -381,6 +412,52 @@ def deduplicate_jobs_detailed(
             )
             return (trust_rank, *_desc_richness_key(rec))
 
+        # F-14: When trust levels are mismatched (one trusted, one untrusted), never let the
+        # untrusted duplicate alter the trusted record's content, identity, URL, metadata,
+        # raw_data, or availability_status—merge ONLY provenance (all_sources / sources).
+        ex_trusted = is_trusted_identity(existing_job.get(EXTERNAL_ID_TRUST_KEY))
+        in_trusted = is_trusted_identity(incoming_job.get(EXTERNAL_ID_TRUST_KEY))
+        if not same_trusted_id and ex_trusted != in_trusted:
+            trusted_rec = existing_job if ex_trusted else incoming_job
+            untrusted_rec = incoming_job if ex_trusted else existing_job
+            merged = dict(trusted_rec)
+
+            combined_sources_set: dict[str, Any] = {}
+            for src_rec in (trusted_rec, untrusted_rec):
+                for s_item in (src_rec.get("all_sources") or []):
+                    if s_item:
+                        combined_sources_set.setdefault(str(s_item).lower(), s_item)
+                if src_rec.get("source"):
+                    combined_sources_set.setdefault(str(src_rec["source"]).lower(), src_rec["source"])
+            merged["all_sources"] = [combined_sources_set[k] for k in sorted(combined_sources_set)]
+
+            if "sources" in trusted_rec or "sources" in untrusted_rec:
+                merged_src_entries: list[Any] = []
+                seen_src_entries: set[str] = set()
+                for src_rec in (trusted_rec, untrusted_rec):
+                    for entry in (src_rec.get("sources") or []):
+                        if isinstance(entry, dict):
+                            key = "dict:" + json.dumps(entry, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
+                        elif isinstance(entry, str) and entry.strip():
+                            key = "str:" + entry.strip().lower()
+                        else:
+                            continue
+                        if key not in seen_src_entries:
+                            seen_src_entries.add(key)
+                            merged_src_entries.append(entry)
+                merged["sources"] = merged_src_entries
+
+            existing_job.clear()
+            existing_job.update(merged)
+            _absorb_trusted_id(existing_job, trusted_rec)
+            merged_ext_id = str(existing_job.get("external_id") or "").strip()
+            if merged_ext_id:
+                seen_by_ext_id[merged_ext_id] = existing_job
+            merged_url = canonicalize_url(str(existing_job.get("url") or existing_job.get("application_url") or ""))
+            if merged_url:
+                _register_url(merged_url, existing_job)
+            return
+
         if same_trusted_id:
             if _desc_richness_key(incoming_job) > _desc_richness_key(existing_job):
                 primary, secondary = incoming_job, existing_job
@@ -468,6 +545,52 @@ def deduplicate_jobs_detailed(
         # Preserve highest trust level among merged records.
         p_trust = normalize_identity_trust(primary.get(EXTERNAL_ID_TRUST_KEY))
         s_trust = normalize_identity_trust(secondary.get(EXTERNAL_ID_TRUST_KEY))
+        # F-14: When trust levels are mismatched (one trusted, one untrusted), never let the
+        # untrusted duplicate alter the trusted record's content, identity, URL, metadata,
+        # raw_data, or availability_status—merge ONLY provenance (all_sources / sources).
+        ex_trusted = is_trusted_identity(existing_job.get(EXTERNAL_ID_TRUST_KEY))
+        in_trusted = is_trusted_identity(incoming_job.get(EXTERNAL_ID_TRUST_KEY))
+        if not same_trusted_id and ex_trusted != in_trusted:
+            trusted_rec = existing_job if ex_trusted else incoming_job
+            untrusted_rec = incoming_job if ex_trusted else existing_job
+            merged = dict(trusted_rec)
+
+            combined_sources_set: dict[str, Any] = {}
+            for src_rec in (trusted_rec, untrusted_rec):
+                for s_item in (src_rec.get("all_sources") or []):
+                    if s_item:
+                        combined_sources_set.setdefault(str(s_item).lower(), s_item)
+                if src_rec.get("source"):
+                    combined_sources_set.setdefault(str(src_rec["source"]).lower(), src_rec["source"])
+            merged["all_sources"] = [combined_sources_set[k] for k in sorted(combined_sources_set)]
+
+            if "sources" in trusted_rec or "sources" in untrusted_rec:
+                merged_src_entries: list[Any] = []
+                seen_src_entries: set[str] = set()
+                for src_rec in (trusted_rec, untrusted_rec):
+                    for entry in (src_rec.get("sources") or []):
+                        if isinstance(entry, dict):
+                            key = "dict:" + json.dumps(entry, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
+                        elif isinstance(entry, str) and entry.strip():
+                            key = "str:" + entry.strip().lower()
+                        else:
+                            continue
+                        if key not in seen_src_entries:
+                            seen_src_entries.add(key)
+                            merged_src_entries.append(entry)
+                merged["sources"] = merged_src_entries
+
+            existing_job.clear()
+            existing_job.update(merged)
+            _absorb_trusted_id(existing_job, trusted_rec)
+            merged_ext_id = str(existing_job.get("external_id") or "").strip()
+            if merged_ext_id:
+                seen_by_ext_id[merged_ext_id] = existing_job
+            merged_url = canonicalize_url(str(existing_job.get("url") or existing_job.get("application_url") or ""))
+            if merged_url:
+                _register_url(merged_url, existing_job)
+            return
+
         if same_trusted_id:
             if p_trust == IdentityTrust.VERIFIED_NATIVE or s_trust == IdentityTrust.VERIFIED_NATIVE:
                 merged[EXTERNAL_ID_TRUST_KEY] = IdentityTrust.VERIFIED_NATIVE.value
@@ -498,6 +621,7 @@ def deduplicate_jobs_detailed(
         # Update existing dict in place so unique_jobs and lookup indexes stay consistent.
         existing_job.clear()
         existing_job.update(merged)
+        _absorb_trusted_id(existing_job, incoming_job)
         merged_ext_id = str(existing_job.get("external_id") or "").strip()
         if merged_ext_id:
             seen_by_ext_id[merged_ext_id] = existing_job
@@ -571,7 +695,7 @@ def deduplicate_jobs_detailed(
             conflict_details.append(conflict_entry)
             seen_by_ext_id[provisional_ext_id] = job
             _register_url(canon_url, job)
-            unique_jobs.append(job)
+            _append_kept(job)
             continue
 
         # 2. Same canonical URL inside the batch: only collapse when title & description agree (or exact match in strict mode)
@@ -618,7 +742,7 @@ def deduplicate_jobs_detailed(
 
                 existing_url = canonicalize_url(str(existing.get("url") or existing.get("application_url") or ""))
                 urls_match = bool(existing_url and canon_url and existing_url == canon_url)
-                desc_similar = _has_high_description_similarity(
+                desc_similar = has_high_description_similarity(
                     str(existing.get("description") or ""),
                     str(job.get("description") or ""),
                 )
@@ -637,7 +761,7 @@ def deduplicate_jobs_detailed(
             seen_by_ext_id[ext_id] = job
         _register_url(canon_url, job)
         _register_dedup_key(dedup_k, job)
-        unique_jobs.append(job)
+        _append_kept(job)
 
     # Annotate cross-listings (64-bit SimHash) and multi-date ghost repost clusters
     intelligence_map = detect_cross_listings_and_reposts(unique_jobs)

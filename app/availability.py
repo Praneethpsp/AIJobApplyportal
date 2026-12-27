@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 import re
 from concurrent.futures import ThreadPoolExecutor
@@ -254,6 +255,154 @@ def detect_unavailable_from_http(
     return False, ""
 
 
+_HARD_CHALLENGE_OR_LOGIN_RE = re.compile(
+    r"\b(?:"
+    r"verify you are human"
+    r"|please verify you are a human"
+    r"|checking your browser"
+    r"|enable javascript and cookies"
+    r"|unusual traffic"
+    r"|pardon our interruption"
+    r"|sign in to (?:continue|view|apply|your account)"
+    r"|log ?in to (?:continue|view|apply|your account)"
+    r"|please (?:sign|log) ?in"
+    r"|join (?:linkedin|now) to (?:view|apply|continue)"
+    r"|authwall"
+    r")\b",
+    re.I,
+)
+_TITLE_OR_SHORT_CHALLENGE_RE = re.compile(
+    r"\b(?:"
+    r"just a moment"
+    r"|attention required"
+    r"|access denied"
+    r"|request blocked"
+    r"|captcha|recaptcha|hcaptcha"
+    r"|sign in|log ?in"
+    r"|cloudflare"
+    r")\b",
+    re.I,
+)
+_JOB_CONTENT_SIGNAL_RE = re.compile(
+    r"\b(?:"
+    r"responsibilit(?:y|ies)"
+    r"|qualifications?"
+    r"|requirements?"
+    r"|skills?"
+    r"|experience"
+    r"|about the (?:role|job|position|team)"
+    r"|job description"
+    r"|what you(?:'ll| will) do"
+    r"|apply now"
+    r"|full[- ]time|part[- ]time|contract"
+    r")\b",
+    re.I,
+)
+_LOGIN_WALL_URL_SEGMENTS = ("/authwall", "/uas/login", "/checkpoint/challenge", "/login", "/signin")
+
+
+def _has_job_posting_json_ld(body_text: str) -> bool:
+    if not body_text:
+        return False
+    try:
+        tree = html.fromstring(body_text)
+    except Exception:
+        return False
+
+    def _walk(obj: Any) -> bool:
+        if isinstance(obj, dict):
+            typ = obj.get("@type")
+            types = typ if isinstance(typ, list) else [typ]
+            if any(str(t).lower() == "jobposting" for t in types if t):
+                return True
+            if "@graph" in obj:
+                return _walk(obj["@graph"])
+        elif isinstance(obj, list):
+            return any(_walk(item) for item in obj)
+        return False
+
+    for raw_ld in tree.xpath('//script[@type="application/ld+json"]/text()'):
+        raw_ld = (raw_ld or "").strip()
+        if not raw_ld:
+            continue
+        try:
+            if _walk(json.loads(raw_ld)):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def has_positive_job_evidence(
+    url: str,
+    source: str,
+    body_text: str,
+    final_url: str = "",
+) -> bool:
+    """
+    Return True only when an HTTP 200 response contains positive evidence of a live
+    job posting (structured JobPosting JSON-LD, LinkedIn/Instahyre active posting markup,
+    or substantial non-challenge job posting content) and is not a bot-check/login wall.
+    """
+    if not body_text or not body_text.strip():
+        return False
+
+    if final_url:
+        final_path = urlparse(final_url.strip().lower()).path
+        if any(seg in final_path for seg in _LOGIN_WALL_URL_SEGMENTS):
+            return False
+
+    visible_text, page_title = extract_visible_text(body_text)
+    if _HARD_CHALLENGE_OR_LOGIN_RE.search(f"{page_title} {visible_text}"):
+        return False
+    if page_title and _TITLE_OR_SHORT_CHALLENGE_RE.search(page_title):
+        return False
+    if len(visible_text) < 600 and _TITLE_OR_SHORT_CHALLENGE_RE.search(visible_text):
+        return False
+
+    if _has_job_posting_json_ld(body_text):
+        return True
+
+    url_l = (url or "").lower()
+    src_l = (source or "").lower()
+    if "instahyre.com" in url_l or src_l == "instahyre":
+        if re.search(r'"is_active"\s*:\s*true\b', body_text, re.I):
+            return True
+
+    if "linkedin.com" in url_l or src_l == "linkedin":
+        try:
+            tree = html.fromstring(body_text)
+            desc_nodes = tree.xpath(
+                '//div[contains(@class, "show-more-less-html__markup")]//text() '
+                '| //div[contains(@class, "description")]//text()'
+            )
+            desc_text = " ".join(" ".join(desc_nodes).split())
+            if len(desc_text) >= 30:
+                return True
+        except Exception:
+            return False
+
+    if len(visible_text) >= 150 and _JOB_CONTENT_SIGNAL_RE.search(visible_text):
+        return True
+
+    try:
+        tree = html.fromstring(body_text)
+        for bad in tree.xpath("//script|//style|//noscript|//nav|//header|//footer"):
+            parent = bad.getparent()
+            if parent is not None:
+                parent.remove(bad)
+        container_nodes = tree.xpath(
+            '//article//text() | //main//text() | //div[contains(@class, "description")]//text()'
+        )
+        container_text = " ".join(" ".join(container_nodes).split())
+        if len(container_text) >= 120:
+            return True
+    except Exception:
+        return False
+
+    return False
+
+
 def verify_job_availability(
     job: dict[str, Any],
     timeout: float = 4.0,
@@ -308,7 +457,9 @@ def verify_job_availability(
                         if is_closed:
                             return {**job, "availability_status": "closed", "closed_reason": reason}
                         if gr.status_code == 200 and not is_linkedin_rate_limited(gr.status_code, str(gr.url)):
-                            return {**job, "availability_status": "open", "closed_reason": ""}
+                            if has_positive_job_evidence(guest_url, "linkedin", gr.text, str(gr.url)):
+                                return {**job, "availability_status": "open", "closed_reason": ""}
+                            return {**job, "availability_status": fallback_status, "closed_reason": job.get("closed_reason") or ""}
                     except Exception:
                         pass
 
@@ -321,7 +472,7 @@ def verify_job_availability(
                 return {**job, "availability_status": "closed", "closed_reason": reason}
             if is_linkedin_rate_limited(resp.status_code, str(resp.url)):
                 record_linkedin_rate_limit(resp.status_code, resp.headers, "linkedin_availability")
-            elif resp.status_code == 200:
+            elif resp.status_code == 200 and has_positive_job_evidence(url, source, resp.text, str(resp.url)):
                 return {**job, "availability_status": "open", "closed_reason": ""}
             return {
                 **job,
@@ -342,7 +493,9 @@ def verify_job_availability(
                     "closed_reason": f"Greenhouse job posting is no longer available (HTTP {resp.status_code}).",
                 }
             if resp.status_code == 200:
-                return {**job, "availability_status": "open", "closed_reason": ""}
+                payload = resp.json()
+                if isinstance(payload, dict) and (payload.get("content") or (payload.get("id") and payload.get("title"))):
+                    return {**job, "availability_status": "open", "closed_reason": ""}
 
         resp = httpx.get(url, headers=HEADERS, timeout=timeout, follow_redirects=True)
         is_closed, reason = detect_unavailable_from_http(
@@ -350,7 +503,7 @@ def verify_job_availability(
         )
         if is_closed:
             return {**job, "availability_status": "closed", "closed_reason": reason}
-        if resp.status_code == 200:
+        if resp.status_code == 200 and has_positive_job_evidence(url, source, resp.text, str(resp.url)):
             return {**job, "availability_status": "open", "closed_reason": ""}
     except Exception as exc:
         logger.debug(f"Availability check skipped for '{job.get('title')}' ({url}): {exc}")
