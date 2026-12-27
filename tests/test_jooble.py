@@ -26,7 +26,7 @@ from app.telemetry import RunStatus, _HttpxSecretRedactFilter, classify_http_fai
 # ---------------------------------------------------------------------------
 
 def test_jooble_api_key_redaction_everywhere():
-    secret = "a1b2c3d4-9999-secret-key"
+    secret = "DUMMY_PLACEHOLDER_KEY"
     raw_url = f"https://in.jooble.org/api/{secret}"
     assert redact_url_secrets(raw_url) == "https://in.jooble.org/api/***"
     assert secret not in sanitize_preview(f"POST {raw_url} failed with status 403")
@@ -191,7 +191,7 @@ def test_jooble_fixture_parsing_and_key_masking(monkeypatch):
 # ---------------------------------------------------------------------------
 
 def test_jooble_403_maps_to_auth_required_and_masks_key():
-    secret = "invalid-key-xyz-123"
+    secret = "INVALID_DUMMY_KEY"
     calls = 0
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -221,7 +221,7 @@ def test_jooble_403_maps_to_auth_required_and_masks_key():
 
 def test_jooble_429_persists_midnight_utc_cooldown():
     init_db()
-    secret = "quota-hit-key-456"
+    secret = "RATE_LIMIT_DUMMY_KEY"
     fixed_now = datetime(2026, 12, 25, 19, 30, 0, tzinfo=timezone.utc)
     expected_secs, expected_iso = seconds_until_next_midnight_utc(fixed_now)
     assert expected_secs == 16200  # 4h 30m until 2026-12-26T00:00:00Z

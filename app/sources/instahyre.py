@@ -4,6 +4,7 @@ import logging
 from typing import Any
 from urllib.parse import urlencode
 
+from ..identity import IdentityTrust, is_ascii_digits
 from ..ingestion_core.http_client import Tier1HttpClient
 from ..parsing import extract_experience_requirement, extract_skills, format_experience_requirement
 from ..portal_config import get_portal_config
@@ -316,9 +317,11 @@ class InstahyreSource(JobSource):
                 if not isinstance(obj, dict):
                     continue
                 job_id = obj.get("id")
-                if not job_id:
+                job_id_str = str(job_id).strip() if job_id is not None else ""
+                if not job_id_str:
                     continue
-                ext_id = f"instahyre-{job_id}"
+                ext_id = f"instahyre-{job_id_str}"
+                id_trust = IdentityTrust.VERIFIED_NATIVE.value if is_ascii_digits(job_id_str) else IdentityTrust.UNTRUSTED.value
                 if ext_id in seen_ids:
                     continue
                 seen_ids.add(ext_id)
@@ -382,6 +385,7 @@ class InstahyreSource(JobSource):
                         salary="",  # Instahyre public search cards do not expose CTC -> undisclosed
                         skills=extracted_skills,
                         raw_data=raw_meta,
+                        identity_trust=id_trust,
                     )
                 )
 

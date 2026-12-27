@@ -5,6 +5,7 @@ import logging
 import re
 from typing import Any
 
+from ..identity import IdentityTrust, is_ascii_digits
 from ..ingestion_core.browser_worker import BrowserWorkerPool, browser_worker_pool, resolve_browser_headless
 from ..parsing import extract_experience_requirement, extract_skills, format_experience_requirement
 from ..portal_config import get_portal_config
@@ -89,7 +90,12 @@ def parse_ambitionbox_jobs(payload: Any, *, source_name: str = "ambitionbox") ->
         raw_url = str(row.get("jdURL") or row.get("url") or row.get("jobUrl") or "").strip()
         job_url = f"{_BASE_ORIGIN}{raw_url}" if raw_url.startswith("/") else raw_url
         raw_id = str(row.get("jobId") or row.get("id") or "").strip()
-        ext_id = f"ambitionbox-{raw_id}" if raw_id else f"ambitionbox-{hashlib.sha256(f'{title}|{company}|{job_url}'.lower().encode()).hexdigest()[:12]}"
+        if raw_id:
+            ext_id = f"ambitionbox-{raw_id}"
+            id_trust = IdentityTrust.VERIFIED_NATIVE.value if is_ascii_digits(raw_id) else IdentityTrust.UNTRUSTED.value
+        else:
+            ext_id = f"ambitionbox-{hashlib.sha256(f'{title}|{company}|{job_url}'.lower().encode()).hexdigest()[:12]}"
+            id_trust = IdentityTrust.UNTRUSTED.value
         if ext_id in seen:
             continue
         seen.add(ext_id)
@@ -120,6 +126,7 @@ def parse_ambitionbox_jobs(payload: Any, *, source_name: str = "ambitionbox") ->
                 salary=sal_clean,
                 skills=sorted(set(extract_skills(f"{title} {desc}"))),
                 raw_data={"ambitionbox": True, "needs_full_jd": True},
+                identity_trust=id_trust,
             )
         )
     return jobs

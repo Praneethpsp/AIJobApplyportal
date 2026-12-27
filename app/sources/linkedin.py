@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import logging
 import random
 import re
@@ -11,6 +12,7 @@ import httpx
 from lxml import html
 
 from ..config import settings
+from ..identity import IdentityTrust
 from ..linkedin_guard import (
     cooldown_remaining_seconds,
     is_linkedin_in_cooldown,
@@ -263,8 +265,13 @@ class LinkedInSource(JobSource):
                         job_url = links[0].split("?")[0] if links else url
                         posted_at = dates[0].strip() if dates else None
 
-                        id_match = re.search(r"(\d{7,})", job_url)
-                        ext_suffix = id_match.group(1) if id_match else str(abs(hash(job_url)) % 10000000)
+                        id_match = re.search(r"([0-9]{7,})", job_url)
+                        if id_match:
+                            ext_suffix = id_match.group(1)
+                            id_trust = IdentityTrust.VERIFIED_NATIVE.value
+                        else:
+                            ext_suffix = f"sha256-{hashlib.sha256(f'{job_url}|{job_title}|{comp_name}'.lower().encode('utf-8')).hexdigest()[:16]}"
+                            id_trust = IdentityTrust.UNTRUSTED.value
                         external_id = f"linkedin-{ext_suffix}"
                         if external_id in seen_ids:
                             continue
@@ -310,6 +317,7 @@ class LinkedInSource(JobSource):
                                 application_url=job_url,
                                 source=self.source_name(),
                                 external_id=external_id,
+                                identity_trust=id_trust,
                                 posted_at=posted_at,
                                 experience_text=experience_text,
                                 description=desc,

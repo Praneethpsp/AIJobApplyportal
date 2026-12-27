@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -13,6 +14,7 @@ import httpx
 from lxml import html
 
 from ..config import PROJECT_ROOT, settings
+from ..identity import IdentityTrust
 from ..location import location_matches
 from ..parsing import extract_experience_requirement, extract_skills, format_experience_requirement
 from .base import JobSource, NormalizedJob, SourceMode
@@ -226,6 +228,7 @@ class CompanyCareerSource(JobSource):
         emp_type_hint: str = "",
         salary: str = "",
         raw_extra: dict[str, Any] | None = None,
+        identity_trust: str = IdentityTrust.UNTRUSTED.value,
     ) -> NormalizedJob:
         extracted_skills = extract_skills(desc)
         exp_req = extract_experience_requirement(desc)
@@ -265,6 +268,7 @@ class CompanyCareerSource(JobSource):
             salary=salary,
             skills=extracted_skills,
             raw_data=raw_meta,
+            identity_trust=identity_trust,
         )
 
     def _fetch_greenhouse_board(
@@ -304,6 +308,7 @@ class CompanyCareerSource(JobSource):
                         desc=desc,
                         ats_vendor="Greenhouse",
                         external_id=f"gh-{board_name}-{job_id}",
+                        identity_trust=IdentityTrust.VERIFIED_NATIVE.value if job_id else IdentityTrust.UNTRUSTED.value,
                         posted_at=j.get("updated_at"),
                         raw_extra={"board": board_name, "id": job_id},
                     )
@@ -368,6 +373,7 @@ class CompanyCareerSource(JobSource):
                         desc=desc,
                         ats_vendor="Ashby",
                         external_id=f"ashby-{slug}-{job_id}",
+                        identity_trust=IdentityTrust.VERIFIED_NATIVE.value if job_id else IdentityTrust.UNTRUSTED.value,
                         posted_at=j.get("publishedAt"),
                         work_mode_hint="remote" if j.get("isRemote") else str(j.get("workplaceType") or ""),
                         emp_type_hint=str(j.get("employmentType") or ""),
@@ -438,6 +444,7 @@ class CompanyCareerSource(JobSource):
                         desc=desc,
                         ats_vendor="Lever",
                         external_id=f"lever-{slug}-{job_id}",
+                        identity_trust=IdentityTrust.VERIFIED_NATIVE.value if job_id else IdentityTrust.UNTRUSTED.value,
                         posted_at=_ms_to_iso(j.get("createdAt")),
                         work_mode_hint=str(j.get("workplaceType") or ""),
                         emp_type_hint=str(cats.get("commitment") or ""),
@@ -480,6 +487,8 @@ class CompanyCareerSource(JobSource):
                 shortcode = str(j.get("shortcode") or "")
                 job_url = str(j.get("shortlink") or j.get("url") or f"https://apply.workable.com/{slug}/j/{shortcode}")
                 desc = _strip_html(j.get("description") or "") or f"{title} at {comp_name}."
+                workable_fallback = hashlib.sha256(f"{slug}|{comp_name}|{title}|{job_url}".lower().encode("utf-8")).hexdigest()[:16]
+                workable_ext_id = f"workable-{slug}-{shortcode}" if shortcode else f"workable-{slug}-sha256-{workable_fallback}"
                 board_jobs.append(
                     self._build_normalized(
                         title=title,
@@ -488,7 +497,8 @@ class CompanyCareerSource(JobSource):
                         url=job_url,
                         desc=desc,
                         ats_vendor="Workable",
-                        external_id=f"workable-{slug}-{shortcode or abs(hash(title))}",
+                        external_id=workable_ext_id,
+                        identity_trust=IdentityTrust.VERIFIED_NATIVE.value if shortcode else IdentityTrust.UNTRUSTED.value,
                         posted_at=j.get("published_on"),
                         work_mode_hint="remote" if j.get("telecommuting") else "",
                         emp_type_hint=str(j.get("employment_type") or ""),
@@ -554,6 +564,7 @@ class CompanyCareerSource(JobSource):
                         desc=desc,
                         ats_vendor="Darwinbox",
                         external_id=f"darwinbox-{company_id}-{jid}",
+                        identity_trust=IdentityTrust.VERIFIED_NATIVE.value if jid else IdentityTrust.UNTRUSTED.value,
                         posted_at=posted_at,
                         salary=salary,
                     )
@@ -611,6 +622,7 @@ class CompanyCareerSource(JobSource):
                         desc=desc,
                         ats_vendor="Keka",
                         external_id=f"keka-{parsed.hostname}-{jid}",
+                        identity_trust=IdentityTrust.VERIFIED_NATIVE.value if jid else IdentityTrust.UNTRUSTED.value,
                         posted_at=row.get("publishedOn"),
                     )
                 )
@@ -690,6 +702,7 @@ class CompanyCareerSource(JobSource):
                             desc=desc,
                             ats_vendor="Greenhouse",
                             external_id=f"gh-{board_name}-{job_id}",
+                        identity_trust=IdentityTrust.VERIFIED_NATIVE.value if job_id else IdentityTrust.UNTRUSTED.value,
                             posted_at=j.get("updated_at"),
                             raw_extra={"board": board_name, "id": job_id},
                         )
@@ -746,6 +759,7 @@ class CompanyCareerSource(JobSource):
                             desc=desc,
                             ats_vendor="Ashby",
                             external_id=f"ashby-{a_slug}-{job_id}",
+                            identity_trust=IdentityTrust.VERIFIED_NATIVE.value if job_id else IdentityTrust.UNTRUSTED.value,
                             posted_at=j.get("publishedAt"),
                             work_mode_hint="remote" if j.get("isRemote") else str(j.get("workplaceType") or ""),
                             emp_type_hint=str(j.get("employmentType") or ""),
@@ -808,6 +822,7 @@ class CompanyCareerSource(JobSource):
                             desc=desc,
                             ats_vendor="Lever",
                             external_id=f"lever-{l_slug}-{job_id}",
+                            identity_trust=IdentityTrust.VERIFIED_NATIVE.value if job_id else IdentityTrust.UNTRUSTED.value,
                             posted_at=_ms_to_iso(j.get("createdAt")),
                             work_mode_hint=str(j.get("workplaceType") or ""),
                             emp_type_hint=str(cats.get("commitment") or ""),

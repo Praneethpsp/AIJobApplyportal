@@ -9,6 +9,7 @@ from urllib.parse import quote_plus
 import httpx
 from lxml import html
 
+from ..identity import IdentityTrust, is_ascii_digits
 from ..ingestion_core.http_client import Tier1HttpClient
 from ..parsing import extract_experience_requirement, extract_skills, format_experience_requirement
 from ..portal_config import get_portal_config
@@ -81,8 +82,11 @@ def parse_freshersworld_html(html_text: str, *, fallback_url: str = "", source_n
             job_url = f"{_BASE_ORIGIN}{job_url}"
 
         raw_job_id = (card.get("job_id") or "").strip()
-        if not raw_job_id:
+        if raw_job_id:
+            id_trust = IdentityTrust.VERIFIED_NATIVE.value if is_ascii_digits(raw_job_id) else IdentityTrust.UNTRUSTED.value
+        else:
             raw_job_id = hashlib.sha256(f"{title}|{company}|{job_url}".lower().encode("utf-8")).hexdigest()[:12]
+            id_trust = IdentityTrust.UNTRUSTED.value
         ext_id = f"freshersworld-{raw_job_id}"
         if ext_id in seen_ids:
             continue
@@ -112,6 +116,7 @@ def parse_freshersworld_html(html_text: str, *, fallback_url: str = "", source_n
                 salary=extract_stated_salary(desc),
                 skills=extracted_skills,
                 raw_data={"url": job_url},
+                identity_trust=id_trust,
             )
         )
     return jobs

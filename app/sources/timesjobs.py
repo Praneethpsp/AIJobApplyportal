@@ -8,6 +8,7 @@ from typing import Any
 
 import httpx
 
+from ..identity import IdentityTrust, is_ascii_digits
 from ..ingestion_core.http_client import Tier1HttpClient
 from ..parsing import extract_skills
 from ..portal_config import get_portal_config
@@ -128,8 +129,10 @@ def parse_timesjobs_payload(payload: Any, *, source_name: str = "timesjobs") -> 
         job_url = str(item.get("jobDetailUrl") or "").strip()
         if raw_id:
             ext_id = f"timesjobs-{raw_id}"
+            id_trust = IdentityTrust.VERIFIED_NATIVE.value if is_ascii_digits(raw_id) else IdentityTrust.UNTRUSTED.value
         else:
             ext_id = f"timesjobs-{hashlib.sha256(f'{title}|{company}|{job_url}'.lower().encode()).hexdigest()[:12]}"
+            id_trust = IdentityTrust.UNTRUSTED.value
         if ext_id in seen_ids:
             continue
         seen_ids.add(ext_id)
@@ -181,6 +184,7 @@ def parse_timesjobs_payload(payload: Any, *, source_name: str = "timesjobs") -> 
                     "timesjobs_tjapi": True,
                     "needs_full_jd": True,
                 },
+                identity_trust=id_trust,
             )
         )
     return jobs

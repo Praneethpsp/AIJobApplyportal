@@ -11,6 +11,14 @@ from contextlib import contextmanager
 from typing import Any, Iterator
 
 from .config import settings
+from .identity import (
+    EXTERNAL_ID_TRUST_KEY,
+    IdentityTrust,
+    build_provisional_external_id,
+    find_job_content_mismatches,
+    is_trusted_identity,
+    normalize_identity_trust,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -382,6 +390,36 @@ def get_conn() -> Iterator[sqlite3.Connection]:
             conn.rollback()
         except Exception:
             pass
+        raise
+    finally:
+        conn.close()
+
+
+@contextmanager
+def get_write_conn() -> Iterator[sqlite3.Connection]:
+    """Acquire an immediate SQLite write transaction (BEGIN IMMEDIATE) so checks and writes are atomic."""
+    ensure_db_dir()
+    db_path = settings.db_path
+    db_id = _db_identity(db_path)
+    if db_id is None or db_id not in _INITIALIZED_DBS:
+        with get_conn():
+            pass
+    conn = sqlite3.connect(db_path, timeout=_SQLITE_TIMEOUT_SECONDS, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    in_tx = False
+    try:
+        _configure_connection(conn)
+        conn.execute("BEGIN IMMEDIATE")
+        in_tx = True
+        yield conn
+        conn.execute("COMMIT")
+        in_tx = False
+    except Exception:
+        if in_tx:
+            try:
+                conn.execute("ROLLBACK")
+            except Exception:
+                pass
         raise
     finally:
         conn.close()
@@ -1329,53 +1367,19 @@ def save_search_config(config: dict[str, Any], candidate_id: int | None = None, 
 
 # --- Jobs ---
 
-def _normalize_job_compare_text(value: Any) -> str:
-    if value is None:
-        return ""
-    return re.sub(r"\s+", " ", str(value).strip().lower())
+def upsert_job_detailed(job: dict[str, Any]) -> dict[str, Any]:
+    """
+    Persist a job atomically under BEGIN IMMEDIATE with fail-closed identity trust (default: UNTRUSTED).
 
-
-def _find_untrusted_job_identity_mismatch(
-    existing: sqlite3.Row,
-    incoming: dict[str, Any],
-) -> list[str]:
-    from .deduplication import canonicalize_url
-
-    mismatched: list[str] = []
-    for field in ("source", "company", "title", "location", "description", "posted_at", "salary"):
-        if _normalize_job_compare_text(existing[field]) != _normalize_job_compare_text(incoming.get(field)):
-            mismatched.append(field)
-    for url_field in ("url", "application_url"):
-        if canonicalize_url(str(existing[url_field] or "")) != canonicalize_url(str(incoming.get(url_field) or "")):
-            mismatched.append(url_field)
-    return mismatched
-
-
-def _build_provisional_job_external_id(requested_external_id: str, incoming: dict[str, Any]) -> str:
-    from .deduplication import canonicalize_url
-
-    raw_source = str(incoming.get("source") or "import").strip().lower()
-    ns = re.sub(r"[^a-z0-9]+", "-", raw_source).strip("-") or "import"
-    basis = {
-        "requested_external_id": requested_external_id,
-        "source": _normalize_job_compare_text(incoming.get("source")),
-        "company": _normalize_job_compare_text(incoming.get("company")),
-        "title": _normalize_job_compare_text(incoming.get("title")),
-        "location": _normalize_job_compare_text(incoming.get("location")),
-        "url": canonicalize_url(str(incoming.get("url") or "")),
-        "application_url": canonicalize_url(str(incoming.get("application_url") or "")),
-        "posted_at": _normalize_job_compare_text(incoming.get("posted_at")),
-        "salary": _normalize_job_compare_text(incoming.get("salary")),
-        "description": _normalize_job_compare_text(incoming.get("description")),
-    }
-    digest = hashlib.sha256(
-        json.dumps(basis, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()[:24]
-    return f"{ns}:prov:{digest}"
-
-
-def upsert_job_with_status(job: dict[str, Any]) -> tuple[int, dict[str, Any] | None]:
-    """Persist a job and detect collisions when external_id lacks trustworthy source context."""
+    Returns:
+        {
+            "job_id": int,
+            "external_id": str | None,
+            "action": "inserted" | "updated" | "duplicate" | "conflict_inserted" | "conflict_duplicate",
+            "identity_trust": str,
+            "conflict": dict | None,
+        }
+    """
     from .availability import detect_unavailable_from_job
     from .deduplication import compute_simhash
     from .employer_confirm import detect_ats_vendor, detect_via_channel
@@ -1391,7 +1395,11 @@ def upsert_job_with_status(job: dict[str, Any]) -> tuple[int, dict[str, Any] | N
         availability_status = "open"
 
     simhash_val = str(job.get("simhash") or compute_simhash(str(job.get("description") or "")))
-    raw_obj = job.get("raw") if isinstance(job.get("raw"), dict) else {}
+    raw_obj = (
+        job.get("raw")
+        if isinstance(job.get("raw"), dict)
+        else (job.get("raw_data") if isinstance(job.get("raw_data"), dict) else {})
+    )
     ats_vendor = str(job.get("ats_vendor") or raw_obj.get("ats_vendor") or detect_ats_vendor(str(job.get("application_url") or job.get("url") or ""), str(job.get("source") or "")))
     via_channel = str(job.get("via_channel") or raw_obj.get("via_channel") or detect_via_channel(job))
     employer_confirmed = 1 if (job.get("employer_confirmed") or via_channel == "Direct Employer ATS") else 0
@@ -1410,37 +1418,69 @@ def upsert_job_with_status(job: dict[str, Any]) -> tuple[int, dict[str, Any] | N
     sources_list = job.get("sources") if isinstance(job.get("sources"), list) else []
     raw_ext_id = job.get("external_id")
     external_id = (str(raw_ext_id).strip() or None) if raw_ext_id is not None else None
-    id_context_trusted = job.get("_external_id_trusted", True) is not False
-    conflict_info: dict[str, Any] | None = None
 
-    with get_conn() as conn:
-        if external_id and not id_context_trusted:
+    # Fail-closed default: absent or unrecognized classification is UNTRUSTED.
+    trust = normalize_identity_trust(job.get(EXTERNAL_ID_TRUST_KEY))
+    id_context_trusted = is_trusted_identity(trust)
+    conflict_info: dict[str, Any] | None = None
+    action = "inserted"
+
+    with get_write_conn() as conn:
+        if external_id:
             existing_row = conn.execute(
                 "SELECT id, source, company, title, location, url, application_url, description, posted_at, salary "
                 "FROM jobs WHERE external_id=?",
                 (external_id,),
             ).fetchone()
             if existing_row is not None:
-                mismatched_fields = _find_untrusted_job_identity_mismatch(existing_row, job)
-                if mismatched_fields:
-                    provisional_ext_id = _build_provisional_job_external_id(external_id, job)
+                if not id_context_trusted:
+                    mismatched_fields = find_job_content_mismatches(existing_row, job)
+                    if not mismatched_fields:
+                        return {
+                            "job_id": int(existing_row["id"]),
+                            "external_id": external_id,
+                            "action": "duplicate",
+                            "identity_trust": trust.value,
+                            "conflict": None,
+                        }
+                    provisional_ext_id = build_provisional_external_id(external_id, job)
                     conflict_info = {
+                        "supplied_external_id": external_id,
                         "requested_external_id": external_id,
                         "provisional_external_id": provisional_ext_id,
                         "existing_job_id": int(existing_row["id"]),
-                        "reason": "context_free_external_id_conflict",
+                        "company": str(job.get("company") or ""),
+                        "title": str(job.get("title") or "Untitled role"),
+                        "reason": "untrusted_external_id_conflict",
                         "source": str(job.get("source") or "manual"),
                         "mismatched_fields": mismatched_fields,
                     }
                     logger.warning(
-                        "Import identity conflict for external_id=%r (existing job_id=%s, mismatched=%s); "
+                        "Import identity conflict for external_id=%r (trust=%s, existing job_id=%s, mismatched=%s); "
                         "saving incoming record under provisional external_id=%r",
                         external_id,
+                        trust.value,
                         existing_row["id"],
                         mismatched_fields,
                         provisional_ext_id,
                     )
                     external_id = provisional_ext_id
+                    existing_prov = conn.execute(
+                        "SELECT id FROM jobs WHERE external_id=?",
+                        (external_id,),
+                    ).fetchone()
+                    if existing_prov is not None:
+                        conflict_info["saved_job_id"] = int(existing_prov["id"])
+                        return {
+                            "job_id": int(existing_prov["id"]),
+                            "external_id": external_id,
+                            "action": "conflict_duplicate",
+                            "identity_trust": trust.value,
+                            "conflict": conflict_info,
+                        }
+                    action = "conflict_inserted"
+                else:
+                    action = "updated"
 
         cursor = conn.execute(
             """
@@ -1513,7 +1553,7 @@ def upsert_job_with_status(job: dict[str, Any]) -> tuple[int, dict[str, Any] | N
                 job.get("description", ""),
                 job.get("salary", ""),
                 json.dumps(job.get("skills", [])),
-                json.dumps(job.get("raw", {})),
+                json.dumps(raw_obj),
                 availability_status,
                 closed_reason,
                 simhash_val,
@@ -1538,12 +1578,24 @@ def upsert_job_with_status(job: dict[str, Any]) -> tuple[int, dict[str, Any] | N
             saved_id = int(cursor.lastrowid)
         if conflict_info is not None:
             conflict_info["saved_job_id"] = saved_id
-        return saved_id, conflict_info
+        return {
+            "job_id": saved_id,
+            "external_id": external_id,
+            "action": action,
+            "identity_trust": trust.value,
+            "conflict": conflict_info,
+        }
+
+
+def upsert_job_with_status(job: dict[str, Any]) -> tuple[int, dict[str, Any] | None]:
+    """Persist a job and detect collisions when external_id is untrusted."""
+    res = upsert_job_detailed(job)
+    return int(res["job_id"]), res["conflict"]
 
 
 def upsert_job(job: dict[str, Any]) -> int:
-    job_id, _ = upsert_job_with_status(job)
-    return job_id
+    res = upsert_job_detailed(job)
+    return int(res["job_id"])
 
 
 def update_job_employer_confirmation(
@@ -2888,12 +2940,15 @@ def _apply_application_partial_update(
         updates.append("next_followup_date=?")
         params.append(effective_followup)
 
+    old_status_norm = (old_dict.get("status") or "saved").strip().lower() or "saved"
+    transitioned_to_applied = ("status" in data) and (old_status_norm != "applied") and (effective_status == "applied")
+
     if "applied_at" in data:
         new_applied_at = _normalize_nullable_date(data["applied_at"])
         updates.append("applied_at=?")
         params.append(new_applied_at)
-    elif not is_restore and effective_status == "applied" and not old_dict.get("applied_at"):
-        # During restoration, preserve historical applied_at verbatim (including NULL) rather than fabricating a date.
+    elif not is_restore and transitioned_to_applied and not old_dict.get("applied_at"):
+        # Auto-set applied_at only on a genuine transition into 'applied' (never on same-status edits or restores).
         updates.append("applied_at=?")
         params.append(now_iso)
 
@@ -2944,14 +2999,14 @@ def upsert_application(
     candidate_id: int | None = None,
     *,
     allow_restore: bool = False,
-) -> None:
+) -> str:
     """Create a new application, partially update an active one, or explicitly restore a soft-deleted one."""
     from datetime import datetime, timezone
 
     cand_id = _resolve_active_candidate_id(candidate_id)
     now_iso = datetime.now(timezone.utc).isoformat()
 
-    with get_conn() as conn:
+    with get_write_conn() as conn:
         old_active = conn.execute(
             "SELECT * FROM applications WHERE candidate_id=? AND job_id=? AND is_deleted=0",
             (cand_id, job_id),
@@ -2959,7 +3014,7 @@ def upsert_application(
 
         if old_active:
             _apply_application_partial_update(conn, dict(old_active), data, now_iso, is_restore=False)
-            return
+            return "updated"
 
         existing_deleted = conn.execute(
             "SELECT * FROM applications WHERE candidate_id=? AND job_id=? AND is_deleted=1",
@@ -2973,9 +3028,9 @@ def upsert_application(
                     cand_id,
                     job_id,
                 )
-                return
+                return "skipped_deleted"
             _apply_application_partial_update(conn, dict(existing_deleted), data, now_iso, is_restore=True)
-            return
+            return "restored"
 
         # Genuinely new application creation path
         raw_create_status = data.get("status")
@@ -3039,6 +3094,7 @@ def upsert_application(
                 "INSERT INTO application_events (application_id, event_type, description) VALUES (?, ?, ?)",
                 (app_id, "followup_scheduled", f"Follow-up set to {next_followup_date}"),
             )
+        return "created"
 
 
 def mark_application_stale(job_id: int, days_quiet: int, candidate_id: int | None = None) -> bool:
@@ -3046,7 +3102,7 @@ def mark_application_stale(job_id: int, days_quiet: int, candidate_id: int | Non
     cand_id = _resolve_active_candidate_id(candidate_id)
     stale_line = f"{_STALE_SWEEP_NOTE_PREFIX} Batch resolved as quiet for {days_quiet} days"
 
-    with get_conn() as conn:
+    with get_write_conn() as conn:
         row = conn.execute(
             "SELECT id, status, notes FROM applications WHERE candidate_id=? AND job_id=? AND is_deleted=0",
             (cand_id, job_id),

@@ -23,6 +23,9 @@ class SourceBlockedException(Exception):
         self.url = url
 
 
+from ..identity import EXTERNAL_ID_TRUST_KEY, IdentityTrust
+
+
 @dataclass
 class NormalizedJob:
     title: str
@@ -40,9 +43,13 @@ class NormalizedJob:
     salary: str = ""
     skills: list[str] = field(default_factory=list)
     raw_data: dict[str, Any] = field(default_factory=dict)
+    identity_trust: str = IdentityTrust.UNTRUSTED.value
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        payload = asdict(self)
+        trust = payload.pop("identity_trust", IdentityTrust.UNTRUSTED.value)
+        payload[EXTERNAL_ID_TRUST_KEY] = trust
+        return payload
 
 
 @dataclass

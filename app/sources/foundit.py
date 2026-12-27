@@ -8,6 +8,7 @@ from urllib.parse import quote_plus
 
 from lxml import html as lxml_html
 
+from ..identity import IdentityTrust, is_ascii_digits
 from ..ingestion_core.http_client import Tier1HttpClient
 from ..parsing import extract_skills
 from ..portal_config import get_portal_config
@@ -264,9 +265,11 @@ class FounditSource(JobSource):
                 if not isinstance(obj, dict):
                     continue
                 raw_id = obj.get("jobId") or obj.get("id")
-                if not raw_id:
+                raw_id_str = str(raw_id).strip() if raw_id is not None else ""
+                if not raw_id_str:
                     continue
-                ext_id = f"foundit-{raw_id}"
+                ext_id = f"foundit-{raw_id_str}"
+                id_trust = IdentityTrust.VERIFIED_NATIVE.value if is_ascii_digits(raw_id_str) else IdentityTrust.UNTRUSTED.value
                 if ext_id in seen_ids:
                     continue
                 seen_ids.add(ext_id)
@@ -322,6 +325,7 @@ class FounditSource(JobSource):
                             "needs_full_jd": not bool(raw_desc),
                             "foundit_middleware": True,
                         },
+                        identity_trust=id_trust,
                     )
                 )
 

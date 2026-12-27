@@ -147,7 +147,8 @@ def fetch_full_job_description(
     source = (job.get("source") or "").lower()
 
     # If already full JD with substantial length, still verify live URL availability if requested
-    needs_full_jd = bool((job.get("raw") or {}).get("needs_full_jd"))
+    raw_meta = job.get("raw") if isinstance(job.get("raw"), dict) else (job.get("raw_data") if isinstance(job.get("raw_data"), dict) else {})
+    needs_full_jd = bool(raw_meta.get("needs_full_jd"))
     if curr_status == "FULL_JD_AVAILABLE" and len(curr_desc) >= 300 and not needs_full_jd:
         skills = job.get("skills") or extract_skills(curr_desc)
         exp_req = extract_experience_requirement(curr_desc)

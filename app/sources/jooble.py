@@ -11,6 +11,7 @@ from typing import Any
 import httpx
 
 from ..database import set_portal_cooldown
+from ..identity import IdentityTrust, is_ascii_signed_int
 from ..ingestion_core.http_client import Tier1HttpClient
 from ..parsing import extract_experience_requirement, extract_skills, format_experience_requirement
 from ..portal_config import get_portal_config, resolve_portal_credentials
@@ -306,11 +307,18 @@ class JoobleSource(JobSource):
                 snippet = _strip_html(item.get("snippet"))
                 job_url = str(item.get("link") or "").strip()
                 raw_id = item.get("id")
-                if raw_id is not None and str(raw_id).strip():
-                    ext_id = f"jooble-{str(raw_id).strip()}"
+                raw_id_str = str(raw_id).strip() if raw_id is not None else ""
+                if raw_id_str:
+                    ext_id = f"jooble-{raw_id_str}"
+                    id_trust = (
+                        IdentityTrust.VERIFIED_NATIVE.value
+                        if is_ascii_signed_int(raw_id_str)
+                        else IdentityTrust.UNTRUSTED.value
+                    )
                 else:
                     digest = hashlib.sha256(f"{title}|{company}|{job_url}".lower().encode("utf-8")).hexdigest()[:12]
                     ext_id = f"jooble-{digest}"
+                    id_trust = IdentityTrust.UNTRUSTED.value
                 if ext_id in seen_ids:
                     continue
                 seen_ids.add(ext_id)
@@ -350,6 +358,7 @@ class JoobleSource(JobSource):
                             "regional_domain": domain,
                             "needs_full_jd": True,
                         },
+                        identity_trust=id_trust,
                     )
                 )
 

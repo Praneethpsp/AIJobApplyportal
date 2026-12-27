@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
 import random
@@ -8,6 +9,7 @@ import time
 from datetime import date, datetime
 from typing import Any
 
+from ..identity import IdentityTrust
 from ..parsing import extract_experience_requirement, extract_skills, format_experience_requirement
 from ..portal_config import get_portal_config
 from ..telemetry import is_debug_scraper_enabled
@@ -343,7 +345,14 @@ class IndeedSource(JobSource):
                 job_id = _clean_val(row.get("id"))
                 job_url = str(_clean_val(row.get("job_url")) or "").strip()
                 direct_url = str(_clean_val(row.get("job_url_direct")) or "").strip()
-                ext_id = f"indeed-{job_id}" if job_id else f"indeed-{abs(hash(job_url or title)) % 10**10}"
+                job_id_str = str(job_id).strip() if job_id is not None else ""
+                if job_id_str:
+                    ext_id = f"indeed-{job_id_str}"
+                    id_trust = IdentityTrust.VERIFIED_NATIVE.value
+                else:
+                    basis = f"{job_url}|{title}".lower().encode("utf-8")
+                    ext_id = f"indeed-sha256-{hashlib.sha256(basis).hexdigest()[:16]}"
+                    id_trust = IdentityTrust.UNTRUSTED.value
                 if ext_id in seen_ids:
                     continue
                 seen_ids.add(ext_id)
@@ -400,6 +409,7 @@ class IndeedSource(JobSource):
                         application_url=direct_url or job_url,
                         source=self.source_name(),
                         external_id=ext_id,
+                        identity_trust=id_trust,
                         posted_at=_to_iso_date(row.get("date_posted")),
                         experience_text=exp_text,
                         description=desc,

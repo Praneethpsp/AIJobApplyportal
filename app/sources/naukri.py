@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import html as html_lib
 import logging
 import re
@@ -12,6 +13,7 @@ from ..parsing import extract_experience_requirement, extract_skills, format_exp
 from ..portal_config import get_portal_config
 from ..telemetry import RunStatus
 from .base import JobSource, NormalizedJob, SourceBlockedException, SourceMode
+from ..identity import IdentityTrust
 
 logger = logging.getLogger(__name__)
 
@@ -226,12 +228,17 @@ def parse_naukri_job_details(payload: Any, *, source_name: str = "naukri") -> li
         title = _strip_html(item.get("title"))
         if not title:
             continue
-        ext_id = f"naukri-{job_id}" if job_id else f"naukri-{abs(hash(title + str(item.get('companyName', '')))) % 100000000}"
+        company = _strip_html(item.get("companyName"))
+        if job_id:
+            ext_id = f"naukri-{job_id}"
+            id_trust = IdentityTrust.VERIFIED_NATIVE.value
+        else:
+            fallback_hash = hashlib.sha256(f"{title}|{company}".lower().encode("utf-8")).hexdigest()[:16]
+            ext_id = f"naukri-sha256-{fallback_hash}"
+            id_trust = IdentityTrust.UNTRUSTED.value
         if ext_id in seen:
             continue
         seen.add(ext_id)
-
-        company = _strip_html(item.get("companyName"))
         exp_text, sal_raw, loc_text = _extract_placeholders(item)
         salary_clean = _normalize_naukri_salary(sal_raw)
         jd_url_raw = str(item.get("jdURL") or "").strip()
@@ -267,6 +274,7 @@ def parse_naukri_job_details(payload: Any, *, source_name: str = "naukri") -> li
                 application_url=job_url,
                 source=source_name,
                 external_id=ext_id,
+                identity_trust=id_trust,
                 posted_at=posted_at,
                 experience_text=exp_text,
                 description=desc,

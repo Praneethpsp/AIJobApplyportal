@@ -26,6 +26,7 @@ from .database import (
 )
 from .deduplication import deduplicate_jobs
 from .fetcher import classify_jd_status, fetch_full_job_description
+from .identity import EXTERNAL_ID_TRUST_KEY
 from .location import location_matches
 from .matching import evaluate_match
 from .notifications import add_notification
@@ -157,6 +158,7 @@ def run_scan_command(args: argparse.Namespace) -> None:
             "skills": j.skills,
             "raw": j.raw_data,
             "jd_status": classify_jd_status(j.description),
+            EXTERNAL_ID_TRUST_KEY: j.identity_trust,
         } for j in location_passed_jobs]
 
         unique_jobs, dup_count = deduplicate_jobs(job_dicts)

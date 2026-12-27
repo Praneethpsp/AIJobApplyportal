@@ -606,7 +606,13 @@ export default function App() {
     try {
       const res = await api.importBrowserJobs(content, source);
       await loadAllData({ refreshIgnored: true });
-      showToast(`Imported ${res.raw_imported} listings (${res.passed_hard_gates} eligible).`);
+      const importedCnt = res.imported_count ?? res.newly_saved ?? 0;
+      const dupCnt = res.exact_duplicate_count ?? res.duplicates_skipped ?? 0;
+      const conflictCnt = res.conflict_count ?? 0;
+      const parts = [`Imported ${importedCnt} new`];
+      if (dupCnt > 0) parts.push(`${dupCnt} duplicate${dupCnt === 1 ? '' : 's'} skipped`);
+      if (conflictCnt > 0) parts.push(`${conflictCnt} conflict${conflictCnt === 1 ? '' : 's'} saved separately`);
+      showToast(`${parts.join(' · ')} (${res.passed_hard_gates || 0} eligible).`, conflictCnt > 0 ? 'info' : 'success');
       return res;
     } finally {
       setIsImporting(false);
@@ -979,6 +985,7 @@ export default function App() {
         isImporting={isImporting}
         onNavigateTab={handleNavigateWithFilter}
         onJobSaved={() => loadAllData({ refreshIgnored: true })}
+        onViewJobDetail={handleViewJobDetail}
         showToast={showToast}
       />
 

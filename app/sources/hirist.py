@@ -9,6 +9,7 @@ from typing import Any
 
 import httpx
 
+from ..identity import IdentityTrust, is_ascii_digits
 from ..ingestion_core.http_client import Tier1HttpClient
 from ..parsing import extract_skills
 from ..portal_config import get_portal_config
@@ -177,11 +178,14 @@ def parse_hirist_jobs(payload: Any, *, source_name: str = "hirist") -> list[Norm
         if not title:
             continue
 
-        if raw_id is not None and str(raw_id).strip():
-            ext_id = f"hirist-{str(raw_id).strip()}"
+        raw_id_str = str(raw_id).strip() if raw_id is not None else ""
+        if raw_id_str:
+            ext_id = f"hirist-{raw_id_str}"
+            id_trust = IdentityTrust.VERIFIED_NATIVE.value if is_ascii_digits(raw_id_str) else IdentityTrust.UNTRUSTED.value
         else:
             digest = hashlib.sha256(f"{title}|{company}".lower().encode("utf-8")).hexdigest()[:12]
             ext_id = f"hirist-{digest}"
+            id_trust = IdentityTrust.UNTRUSTED.value
         if ext_id in seen_ids:
             continue
         seen_ids.add(ext_id)
@@ -261,6 +265,7 @@ def parse_hirist_jobs(payload: Any, *, source_name: str = "hirist") -> list[Norm
                 salary=salary_text,
                 skills=extracted_skills,
                 raw_data=raw_meta,
+                identity_trust=id_trust,
             )
         )
     return jobs

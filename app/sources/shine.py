@@ -8,6 +8,7 @@ from typing import Any
 import httpx
 from lxml import html
 
+from ..identity import IdentityTrust, is_ascii_digits
 from ..ingestion_core.http_client import Tier1HttpClient
 from ..parsing import extract_experience_requirement, extract_skills, format_experience_requirement
 from ..portal_config import get_portal_config
@@ -105,7 +106,13 @@ def parse_shine_html(html_text: str, *, fallback_loc: str = "", source_name: str
             sal_text = extract_stated_salary(desc)
 
         clean_path = rel_url.split("?")[0].rstrip("/")
-        job_id = clean_path.split("/")[-1] if clean_path else hashlib.sha256(f"{job_title}|{comp_name}".lower().encode("utf-8")).hexdigest()[:12]
+        path_tail = clean_path.split("/")[-1] if clean_path else ""
+        if is_ascii_digits(path_tail):
+            job_id = path_tail
+            id_trust = IdentityTrust.VERIFIED_NATIVE.value
+        else:
+            job_id = path_tail or hashlib.sha256(f"{job_title}|{comp_name}".lower().encode("utf-8")).hexdigest()[:12]
+            id_trust = IdentityTrust.UNTRUSTED.value
         ext_id = f"shine-{job_id}"
         if ext_id in seen_ids:
             continue
@@ -129,6 +136,7 @@ def parse_shine_html(html_text: str, *, fallback_loc: str = "", source_name: str
                 salary=sal_text,
                 skills=extracted_skills,
                 raw_data={"url": job_url},
+                identity_trust=id_trust,
             )
         )
     return jobs

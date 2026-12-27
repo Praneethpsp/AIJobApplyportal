@@ -60,6 +60,7 @@ from .database import (
     update_user_integration_test_result,
     upsert_application,
     upsert_job,
+    upsert_job_detailed,
     upsert_job_with_status,
     upsert_match,
     list_excluded_matches,
@@ -80,7 +81,8 @@ from .notifications import (
     delete_notification as remove_notification,
 )
 from .analytics import calculate_funnel_analytics, calculate_outcome_calibration
-from .deduplication import deduplicate_jobs
+from .deduplication import deduplicate_jobs, deduplicate_jobs_detailed
+from .identity import EXTERNAL_ID_TRUST_KEY, IdentityTrust, strip_internal_identity_fields
 from .employer_confirm import confirm_at_employer
 from .export import export_markdown_to_docx, export_markdown_to_pdf
 from .fetcher import classify_jd_status, fetch_full_job_description
@@ -196,6 +198,7 @@ class ApplicationInput(BaseModel):
     score_at_apply: float | None = None
     applied_at: str | None = None
     next_followup_date: str | None = None
+    restore_deleted: bool = False
 
 
 class ExcludeMatchInput(BaseModel):
@@ -265,16 +268,19 @@ def health(response: Response) -> dict[str, str]:
 def resolve_candidate(request: Request, candidate_id: int | None = None) -> dict[str, Any] | None:
     if candidate_id is not None:
         cand = get_candidate(candidate_id)
-        if cand:
-            return cand
+        if not cand:
+            raise HTTPException(status_code=404, detail=f"Candidate profile {candidate_id} not found.")
+        return cand
     hdr = request.headers.get("x-candidate-id") or request.headers.get("X-Candidate-Id")
-    if hdr:
+    if hdr is not None and str(hdr).strip() != "":
         try:
-            cand = get_candidate(int(hdr))
-            if cand:
-                return cand
-        except (ValueError, TypeError):
-            pass
+            hdr_id = int(str(hdr).strip())
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail="Invalid X-Candidate-Id header.") from exc
+        cand = get_candidate(hdr_id)
+        if not cand:
+            raise HTTPException(status_code=404, detail=f"Candidate profile {hdr_id} not found.")
+        return cand
     return get_candidate()
 
 
@@ -978,6 +984,7 @@ def run_discovery_scan(
             "availability_status": (j.raw_data or {}).get("availability_status", ""),
             "closed_reason": (j.raw_data or {}).get("closed_reason", ""),
             "jd_status": classify_jd_status(j.description),
+            EXTERNAL_ID_TRUST_KEY: j.identity_trust,
         } for j in location_passed_jobs]
 
         unique_jobs, dup_count = deduplicate_jobs(job_dicts)
@@ -1667,15 +1674,78 @@ def get_system_history(
 
 # --- Jobs Endpoints ---
 
+def _persist_import_batch(
+    jobs: list[dict[str, Any]],
+    dedup_stats: dict[str, Any],
+) -> dict[str, Any]:
+    saved_ids: list[int] = []
+    primary_id_by_ext_id: dict[str, int] = {}
+    conflict_details: list[dict[str, Any]] = []
+    imported_count = 0
+    exact_duplicate_count = int(dedup_stats.get("exact_duplicate_count") or 0)
+    updated_count = 0
+
+    for job in jobs:
+        batch_conflict = job.pop("_batch_conflict", None)
+        submitted_ext_id = str(job.get("external_id") or "").strip()
+        res = upsert_job_detailed(job)
+        saved_id = int(res["job_id"])
+        saved_ids.append(saved_id)
+        ext_id = res.get("external_id")
+        if batch_conflict is None:
+            if res.get("conflict") and res["conflict"].get("existing_job_id") and submitted_ext_id:
+                primary_id_by_ext_id.setdefault(submitted_ext_id, int(res["conflict"]["existing_job_id"]))
+            elif ext_id:
+                primary_id_by_ext_id.setdefault(str(ext_id), saved_id)
+
+        if batch_conflict is not None:
+            batch_conflict["saved_job_id"] = saved_id
+            primary_ext = batch_conflict.pop("batch_primary_external_id", None)
+            if primary_ext and primary_ext in primary_id_by_ext_id:
+                batch_conflict["existing_job_id"] = primary_id_by_ext_id[primary_ext]
+            elif res.get("conflict") and res["conflict"].get("existing_job_id"):
+                batch_conflict["existing_job_id"] = res["conflict"]["existing_job_id"]
+            conflict_details.append(batch_conflict)
+        elif res["conflict"] is not None:
+            conflict_details.append(res["conflict"])
+        elif res["action"] == "inserted":
+            imported_count += 1
+        elif res["action"] == "duplicate":
+            exact_duplicate_count += 1
+        elif res["action"] == "updated":
+            updated_count += 1
+
+    return {
+        "saved_ids": saved_ids,
+        "imported_count": imported_count,
+        "exact_duplicate_count": exact_duplicate_count,
+        "updated_count": updated_count,
+        "conflict_count": len(conflict_details),
+        "skipped_count": exact_duplicate_count,
+        "conflict_details": conflict_details,
+        "conflicts": conflict_details,
+        "ambiguous_count": int(dedup_stats.get("ambiguous_count") or 0),
+    }
+
+
 @app.post("/api/jobs")
 def create_job(payload: JobInput) -> dict[str, Any]:
-    job_dict = payload.model_dump()
+    job_dict = strip_internal_identity_fields(payload.model_dump())
+    job_dict[EXTERNAL_ID_TRUST_KEY] = IdentityTrust.UNTRUSTED.value
     if job_dict.get("description"):
         clean_desc, findings = sanitize_job_description(job_dict["description"])
         job_dict["description"] = clean_desc
         job_dict["integrity_guard"] = findings
-    job_id = upsert_job(job_dict)
-    return {"job_id": job_id, "job": get_job(job_id)}
+    res = upsert_job_detailed(job_dict)
+    saved_id = int(res["job_id"])
+    conflict = res["conflict"]
+    return {
+        "job_id": saved_id,
+        "job": get_job(saved_id),
+        "action": res["action"],
+        "conflict_count": 1 if conflict else 0,
+        "conflict": conflict,
+    }
 
 
 @app.post("/api/jobs/{job_id}/confirm-employer")
@@ -1764,19 +1834,19 @@ def import_jobs_text(payload: dict[str, str]) -> dict[str, Any]:
             raw_jobs = import_json(text, source_context=source_context)
         else:
             raise ValueError("format must be csv or json")
-        unique, _ = deduplicate_jobs(raw_jobs)
-        ids: list[int] = []
-        conflicts: list[dict[str, Any]] = []
-        for job in unique:
-            saved_id, conflict = upsert_job_with_status(job)
-            ids.append(saved_id)
-            if conflict is not None:
-                conflicts.append(conflict)
+        unique, dedup_stats = deduplicate_jobs_detailed(raw_jobs, strict_imports=True)
+        summary = _persist_import_batch(unique, dedup_stats)
+        ids = summary["saved_ids"]
         return {
-            "imported": len(ids),
+            "imported": summary["imported_count"],
+            "imported_count": summary["imported_count"],
+            "exact_duplicate_count": summary["exact_duplicate_count"],
+            "skipped_count": summary["skipped_count"],
             "job_ids": ids,
-            "conflict_count": len(conflicts),
-            "conflicts": conflicts,
+            "conflict_count": summary["conflict_count"],
+            "conflict_details": summary["conflict_details"],
+            "conflicts": summary["conflicts"],
+            "ambiguous_count": summary["ambiguous_count"],
         }
     except (ValueError, json.JSONDecodeError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1818,8 +1888,9 @@ def import_browser_discovered_jobs(
         else:
             location_rejected_count += 1
 
-    # 3. Deduplicate against existing database and current batch
-    unique_jobs, dup_count = deduplicate_jobs(location_passed_jobs)
+    # 3. Content-aware deduplication (never drop conflicting external_id records or fuzzy-merge imports)
+    unique_jobs, dedup_stats = deduplicate_jobs_detailed(location_passed_jobs, strict_imports=True)
+    dup_count = int(dedup_stats["exact_duplicate_count"])
 
     # 4. Fetch full JD & availability check where accessible (plus optional AI metadata enrichment for single pastes)
     from .link_analyzer import _ai_enrich_job_fields
@@ -1828,15 +1899,15 @@ def import_browser_discovered_jobs(
         enriched = fetch_full_job_description(j, check_availability=True)
         if len(unique_jobs) == 1:
             enriched, _ai_meta = _ai_enrich_job_fields(enriched)
+        # Preserve server-side identity trust and batch conflict annotation across enrichment.
+        enriched[EXTERNAL_ID_TRUST_KEY] = IdentityTrust.UNTRUSTED.value
+        if "_batch_conflict" in j:
+            enriched["_batch_conflict"] = j["_batch_conflict"]
         enriched_jobs.append(enriched)
-        
-    saved_ids: list[int] = []
-    conflicts: list[dict[str, Any]] = []
-    for j in enriched_jobs:
-        saved_id, conflict = upsert_job_with_status(j)
-        saved_ids.append(saved_id)
-        if conflict is not None:
-            conflicts.append(conflict)
+
+    summary = _persist_import_batch(enriched_jobs, dedup_stats)
+    saved_ids = summary["saved_ids"]
+    conflicts = summary["conflict_details"]
 
     # 5. Run matching hard gates if candidate exists (same rules as normal scans)
     passed_hard_gates = 0
@@ -1915,11 +1986,23 @@ def import_browser_discovered_jobs(
         "location_passed": len(location_passed_jobs),
         "location_rejected": location_rejected_count,
         "deduplicated": len(enriched_jobs),
-        "duplicates_skipped": dup_count,
+        "duplicates_skipped": summary["exact_duplicate_count"],
+        "imported_count": summary["imported_count"],
+        "newly_saved": summary["imported_count"],
+        "exact_duplicate_count": summary["exact_duplicate_count"],
+        "skipped_count": summary["skipped_count"] + location_rejected_count,
+        "is_all_duplicates": (
+            raw_count > 0
+            and summary["imported_count"] == 0
+            and summary["conflict_count"] == 0
+            and summary["exact_duplicate_count"] > 0
+        ),
         "parsed_jobs": parsed_summary,
         "saved_job_ids": saved_ids,
-        "conflict_count": len(conflicts),
+        "conflict_count": summary["conflict_count"],
+        "conflict_details": conflicts,
         "conflicts": conflicts,
+        "ambiguous_count": summary["ambiguous_count"],
         "passed_hard_gates": passed_hard_gates,
         "ignored_count": ignored_count,
         "skill_rejected": skill_rejected,
@@ -1940,19 +2023,19 @@ def import_jobs_feed_url(payload: dict[str, str]) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail="URL is required.")
     try:
         raw_jobs = import_rss_url(url) if fmt == "rss" else import_json_url(url)
-        unique, _ = deduplicate_jobs(raw_jobs)
-        ids: list[int] = []
-        conflicts: list[dict[str, Any]] = []
-        for job in unique:
-            saved_id, conflict = upsert_job_with_status(job)
-            ids.append(saved_id)
-            if conflict is not None:
-                conflicts.append(conflict)
+        unique, dedup_stats = deduplicate_jobs_detailed(raw_jobs, strict_imports=True)
+        summary = _persist_import_batch(unique, dedup_stats)
+        ids = summary["saved_ids"]
         return {
-            "imported": len(ids),
+            "imported": summary["imported_count"],
+            "imported_count": summary["imported_count"],
+            "exact_duplicate_count": summary["exact_duplicate_count"],
+            "skipped_count": summary["skipped_count"],
             "job_ids": ids,
-            "conflict_count": len(conflicts),
-            "conflicts": conflicts,
+            "conflict_count": summary["conflict_count"],
+            "conflict_details": summary["conflict_details"],
+            "conflicts": summary["conflicts"],
+            "ambiguous_count": summary["ambiguous_count"],
         }
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Could not import URL: {exc}") from exc
@@ -2006,14 +2089,20 @@ def save_analyzed_job_endpoint(
         raise HTTPException(status_code=400, detail="Upload a resume first.")
     cand_id = int(candidate["id"])
     config = get_search_config(candidate_id=cand_id)
-    job = _finalize_job_dict(payload.job)
+    cleaned_job = strip_internal_identity_fields(payload.job)
+    job = _finalize_job_dict(cleaned_job)
+    job[EXTERNAL_ID_TRUST_KEY] = IdentityTrust.UNTRUSTED.value
     if not job.get("description"):
         raise HTTPException(status_code=400, detail="Job description is required to save.")
     match_res, comp, intel = evaluate_prepared_job(job, candidate, config)
-    job_id = upsert_job(job)
+    res = upsert_job_detailed(job)
+    job_id = int(res["job_id"])
     upsert_match(cand_id, job_id, match_res)
     return {
         "job_id": job_id,
+        "action": res["action"],
+        "conflict_count": 1 if res["conflict"] else 0,
+        "conflict": res["conflict"],
         "eligible": bool(match_res.get("eligible")),
         "match": match_res,
         "compensation_analysis": comp,
@@ -2360,11 +2449,13 @@ def _save_application_request(
     candidate_id: int | None,
     *,
     allow_clear_applied_at: bool,
+    force_restore: bool = False,
 ) -> dict[str, Any]:
     job = get_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found.")
     data = payload.model_dump(exclude_unset=True)
+    explicit_restore = bool(data.pop("restore_deleted", False)) or force_restore
     if "status" in data:
         if data["status"] is None or not validate_status(data["status"]):
             raise HTTPException(status_code=400, detail=f"Invalid application status: '{data['status']}'")
@@ -2380,10 +2471,19 @@ def _save_application_request(
     candidate = resolve_candidate(request, candidate_id)
     cand_id = int(candidate["id"]) if candidate else 1
 
-    upsert_application(job_id, data, candidate_id=cand_id, allow_restore=True)
+    action = upsert_application(job_id, data, candidate_id=cand_id, allow_restore=explicit_restore)
+    if action == "skipped_deleted":
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Application was deleted. Pass restore_deleted=true or call "
+                f"POST /api/applications/{job_id}/restore to restore it without losing history."
+            ),
+        )
     saved = get_application_by_job(job_id, candidate_id=cand_id)
     return {
-        "status": "saved",
+        "status": "restored" if action == "restored" else "saved",
+        "action": action,
         "id": saved["id"] if saved else None,
         "application_id": saved["id"] if saved else None,
         "job_id": str(job_id),
@@ -2412,6 +2512,33 @@ def patch_application(job_id: int, payload: ApplicationInput, request: Request, 
         request,
         candidate_id,
         allow_clear_applied_at=True,
+    )
+
+
+@app.post("/api/applications/{job_id}/restore")
+def restore_application_endpoint(
+    job_id: int,
+    request: Request,
+    payload: ApplicationInput | None = None,
+    candidate_id: int | None = None,
+) -> dict[str, Any]:
+    candidate = resolve_candidate(request, candidate_id)
+    cand_id = int(candidate["id"]) if candidate else 1
+    with get_conn() as conn:
+        exists_row = conn.execute(
+            "SELECT id FROM applications WHERE candidate_id=? AND job_id=?",
+            (cand_id, job_id),
+        ).fetchone()
+    if not exists_row:
+        raise HTTPException(status_code=404, detail="Application not found.")
+    eff_payload = payload if payload is not None else ApplicationInput()
+    return _save_application_request(
+        job_id,
+        eff_payload,
+        request,
+        cand_id,
+        allow_clear_applied_at=False,
+        force_restore=True,
     )
 
 

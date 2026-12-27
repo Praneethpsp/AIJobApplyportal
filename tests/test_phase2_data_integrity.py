@@ -963,13 +963,26 @@ def test_v02_soft_deleted_application_restores_all_fields_id_history_and_applied
         assert still_deleted["notes"] == "Detailed HM notes preserved"
         assert ev_count_after_bg == orig_events
 
-        # Explicit user-initiated status-only save restores the row losslessly
-        r_restore = client.post(
+        # Ordinary save without explicit restoration intent must return 409 Conflict and NOT revive the row
+        r_blocked = client.post(
             f"/api/applications/{job_id}",
             headers={"X-Candidate-Id": str(cand_id)},
             json={"status": "screening"},
         )
+        assert r_blocked.status_code == 409
+        with get_conn() as conn:
+            still_deleted_api = dict(conn.execute("SELECT * FROM applications WHERE id=?", (before["id"],)).fetchone())
+        assert still_deleted_api["is_deleted"] == 1
+        assert still_deleted_api["status"] == "applied"
+
+        # Explicit user-initiated restore with status-only update restores the row losslessly
+        r_restore = client.post(
+            f"/api/applications/{job_id}",
+            headers={"X-Candidate-Id": str(cand_id)},
+            json={"status": "screening", "restore_deleted": True},
+        )
         assert r_restore.status_code == 200
+        assert r_restore.json()["action"] == "restored"
 
         with get_conn() as conn:
             after = dict(conn.execute("SELECT * FROM applications WHERE candidate_id=? AND job_id=?", (cand_id, job_id)).fetchone())
@@ -1006,11 +1019,12 @@ def test_v02_soft_deleted_application_restores_all_fields_id_history_and_applied
 
         # Calling restore a second time must not duplicate the row or the 'restored' event
         r_restore_again = client.post(
-            f"/api/applications/{job_id}",
+            f"/api/applications/{job_id}/restore",
             headers={"X-Candidate-Id": str(cand_id)},
             json={"status": "screening"},
         )
         assert r_restore_again.status_code == 200
+        assert r_restore_again.json()["action"] == "updated"
         with get_conn() as conn:
             assert conn.execute("SELECT COUNT(*) FROM applications WHERE candidate_id=? AND job_id=?", (cand_id, job_id)).fetchone()[0] == 1
             assert conn.execute("SELECT COUNT(*) FROM application_events WHERE application_id=? AND event_type='restored'", (before["id"],)).fetchone()[0] == 1
@@ -1027,15 +1041,25 @@ def test_v02_restore_preserves_null_applied_at_without_fabricating_date(isolated
             json={"status": "saved", "notes": "Saved note", "recruiter_name": "Devika"},
         )
         assert r_create.status_code == 200
+        assert r_create.json()["action"] == "created"
         assert client.delete(f"/api/applications/{job_id}", headers={"X-Candidate-Id": str(cand_id)}).status_code == 200
 
-        # Restore with status='applied' without supplying applied_at -> must NOT fabricate a historical date
-        r_restore = client.post(
+        # Restore without explicit intent is rejected (409)
+        r_blocked = client.patch(
             f"/api/applications/{job_id}",
             headers={"X-Candidate-Id": str(cand_id)},
             json={"status": "applied"},
         )
+        assert r_blocked.status_code == 409
+
+        # Restore via dedicated /restore endpoint with status='applied' and no applied_at -> must NOT fabricate a historical date
+        r_restore = client.post(
+            f"/api/applications/{job_id}/restore",
+            headers={"X-Candidate-Id": str(cand_id)},
+            json={"status": "applied"},
+        )
         assert r_restore.status_code == 200
+        assert r_restore.json()["action"] == "restored"
 
         with get_conn() as conn:
             row = dict(conn.execute("SELECT * FROM applications WHERE candidate_id=? AND job_id=?", (cand_id, job_id)).fetchone())
@@ -1047,5 +1071,457 @@ def test_v02_restore_preserves_null_applied_at_without_fabricating_date(isolated
         assert row["notes"] == "Saved note"
         assert row["recruiter_name"] == "Devika"
         assert restored_cnt == 1
+
+
+# --- Group 1B.2: Identity Trust, Intra-Batch Duplicates, Atomicity, Applied Date, Profile Safety ---
+
+
+def test_b01_pasted_plain_text_same_company_title_location_never_overwrite(isolated_db: Path):
+    save_candidate({"name": "B01 Paste", "email": "b01paste@example.com", "skills": ["Python"]}, is_new=True)
+    # Delimited plain-text blocks (\n\n) sharing exact company, title, and location, but different JD/team/salary
+    plain_batch = (
+        "Senior Backend Engineer\n"
+        "Acme Corp\n"
+        "Bangalore\n"
+        "35 LPA\n"
+        "Build payments ledger APIs in Python and PostgreSQL for merchant payouts team.\n\n"
+        "Senior Backend Engineer\n"
+        "Acme Corp\n"
+        "Bangalore\n"
+        "45 LPA\n"
+        "Build search ranking and vector retrieval services in Python and Rust for discovery team.\n"
+    )
+
+    with TestClient(app) as client:
+        resp = client.post("/api/jobs/import-browser", json={"source": "naukri", "content": plain_batch})
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["raw_imported"] == 2
+        assert body["imported_count"] == 2
+        assert body["exact_duplicate_count"] == 0
+        assert len(set(body["saved_job_ids"])) == 2
+
+        # Also verify two separate single-JD pastes with same company/title/location (hits _parse_single_full_jd)
+        single_a = (
+            "Platform Engineer\n"
+            "Acme Corp\n"
+            "Bangalore\n"
+            "About the role: Build Kubernetes cluster autoscaling and Go control plane tooling for infra team."
+        )
+        single_b = (
+            "Platform Engineer\n"
+            "Acme Corp\n"
+            "Bangalore\n"
+            "About the role: Build observability pipelines using OpenTelemetry and ClickHouse for telemetry team."
+        )
+        ra = client.post("/api/jobs/import-browser", json={"source": "naukri", "content": single_a})
+        rb = client.post("/api/jobs/import-browser", json={"source": "naukri", "content": single_b})
+        assert ra.status_code == 200 and rb.status_code == 200
+        assert ra.json()["saved_job_ids"][0] != rb.json()["saved_job_ids"][0]
+
+    with get_conn() as conn:
+        rows = [dict(r) for r in conn.execute("SELECT id, external_id, company, title, location, description FROM jobs ORDER BY id").fetchall()]
+    assert len(rows) == 4
+    assert all(":sha256:" in r["external_id"] for r in rows)
+    assert len({r["external_id"] for r in rows}) == 4
+    descs = " || ".join(r["description"].lower() for r in rows)
+    assert "payments ledger" in descs and "vector retrieval" in descs
+    assert "kubernetes" in descs and "opentelemetry" in descs
+
+
+def test_b01_pasted_html_two_openings_same_employer_never_overwrite(isolated_db: Path):
+    save_candidate({"name": "B01 HTML", "email": "b01html@example.com", "skills": ["Python"]}, is_new=True)
+    html_batch = """
+    <div class="srp-jobtuple-wrapper">
+      <a class="title" href="https://www.naukri.com/job-listings-111111">Senior Backend Engineer</a>
+      <a class="comp-name">Acme India</a>
+      <span class="locWdth">Bengaluru</span>
+      <span class="sal-wrap">30-40 Lacs PA</span>
+      <div class="job-desc">Core banking payments API team using Python and Kafka.</div>
+    </div>
+    <div class="srp-jobtuple-wrapper">
+      <a class="title" href="https://www.naukri.com/job-listings-222222">Senior Backend Engineer</a>
+      <a class="comp-name">Acme India</a>
+      <span class="locWdth">Bengaluru</span>
+      <span class="sal-wrap">42-55 Lacs PA</span>
+      <div class="job-desc">Fraud detection streaming platform team using Python and Flink.</div>
+    </div>
+    """
+
+    with TestClient(app) as client:
+        resp = client.post("/api/jobs/import-browser", json={"source": "naukri", "content": html_batch})
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["imported_count"] == 2
+        assert body["exact_duplicate_count"] == 0
+        assert len(set(body["saved_job_ids"])) == 2
+
+    with get_conn() as conn:
+        rows = [dict(r) for r in conn.execute("SELECT external_id, url, description FROM jobs ORDER BY id").fetchall()]
+    assert len(rows) == 2
+    assert rows[0]["external_id"] != rows[1]["external_id"]
+    assert all(":sha256:" in r["external_id"] for r in rows)
+    assert {r["url"] for r in rows} == {
+        "https://www.naukri.com/job-listings-111111",
+        "https://www.naukri.com/job-listings-222222",
+    }
+
+
+def test_b02_json_batch_same_id_and_exact_duplicates_reported_accurately(isolated_db: Path):
+    batch = json.dumps([
+        {
+            "external_id": "shared-99",
+            "title": "Backend Engineer",
+            "company": "AlphaTech",
+            "location": "Bengaluru",
+            "description": "FastAPI backend systems",
+            "_identity_trust": "verified_native",
+            "identity_trust": "verified_native",
+        },
+        {
+            # Exact duplicate of row 1
+            "external_id": "shared-99",
+            "title": "Backend Engineer",
+            "company": "AlphaTech",
+            "location": "Bengaluru",
+            "description": "FastAPI backend systems",
+        },
+        {
+            # Conflicting record reusing same external_id with different content
+            "external_id": "shared-99",
+            "title": "Staff ML Engineer",
+            "company": "BetaAI",
+            "location": "Hyderabad",
+            "description": "PyTorch distributed training",
+        },
+    ])
+
+    with TestClient(app) as client:
+        resp = client.post("/api/jobs/import", json={"format": "json", "content": batch})
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+
+    assert body["imported_count"] == 1
+    assert body["exact_duplicate_count"] == 1
+    assert body["conflict_count"] == 1
+    assert body["skipped_count"] == 1
+    assert len(set(body["job_ids"])) == 2
+    assert len(body["conflict_details"]) == 1
+
+    cf = body["conflict_details"][0]
+    assert cf["row_index"] == 3
+    assert cf["supplied_external_id"] == "json:shared-99"
+    assert cf["company"] == "BetaAI"
+    assert cf["title"] == "Staff ML Engineer"
+    assert cf["reason"] == "duplicate_external_id_content_mismatch"
+    assert cf["existing_job_id"] == body["job_ids"][0]
+    assert cf["saved_job_id"] == body["job_ids"][1]
+    assert cf["existing_job_id"] != cf["saved_job_id"]
+
+    with get_conn() as conn:
+        rows = [dict(r) for r in conn.execute("SELECT id, external_id, company, title FROM jobs ORDER BY id").fetchall()]
+    assert len(rows) == 2
+    assert rows[0]["external_id"] == "json:shared-99"
+    assert rows[0]["company"] == "AlphaTech"
+    assert rows[1]["external_id"].startswith("json:prov:")
+    assert rows[1]["company"] == "BetaAI"
+
+
+def test_b02_csv_batch_same_id_and_preexisting_row_linkage(isolated_db: Path):
+    pre_id = upsert_job({
+        "external_id": "partner:csv-dup-1",
+        "source": "partner",
+        "title": "Existing Platform Role",
+        "company": "OrigCo",
+        "location": "Remote",
+        "description": "Original pre-existing record",
+    })
+    csv_content = (
+        "external_id,source,title,company,location,description\n"
+        "csv-dup-1,partner,Incoming Role A,NewCoA,Pune,First colliding CSV row\n"
+        "csv-dup-1,partner,Incoming Role B,NewCoB,Mumbai,Second colliding CSV row\n"
+        "csv-dup-1,partner,Incoming Role A,NewCoA,Pune,First colliding CSV row\n"
+    )
+
+    with TestClient(app) as client:
+        resp = client.post("/api/jobs/import", json={"format": "csv", "content": csv_content})
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+
+    # Row 1 conflicts with pre-existing DB row; row 2 conflicts in-batch (linked to pre-existing holder); row 3 is exact dup of row 1
+    assert body["imported_count"] == 0
+    assert body["exact_duplicate_count"] == 1
+    assert body["skipped_count"] == 1
+    assert body["conflict_count"] == 2
+    assert len(body["conflict_details"]) == 2
+    for cf in body["conflict_details"]:
+        assert cf["existing_job_id"] == pre_id
+        assert cf["saved_job_id"] != pre_id
+
+    with get_conn() as conn:
+        rows = [dict(r) for r in conn.execute("SELECT id, external_id, company FROM jobs ORDER BY id").fetchall()]
+    assert len(rows) == 3
+    assert rows[0]["id"] == pre_id and rows[0]["company"] == "OrigCo"
+    assert {rows[1]["company"], rows[2]["company"]} == {"NewCoA", "NewCoB"}
+
+
+def test_b04_manual_create_and_save_analyzed_resist_id_collision_and_trust_spoofing(isolated_db: Path):
+    from app.database import upsert_match
+
+    cand_id = save_candidate({"name": "B04 User", "email": "b04@example.com", "skills": ["Python"]}, is_new=True)
+    orig_id = upsert_job({
+        "external_id": "manual-protected-1",
+        "source": "manual",
+        "title": "Original Staff Engineer",
+        "company": "ProtectedCo",
+        "location": "Bengaluru",
+        "description": "Original role with active application history.",
+    })
+    upsert_application(orig_id, {"status": "applied", "notes": "Original app note"}, candidate_id=cand_id)
+    upsert_match(cand_id, orig_id, {"eligible": True, "score": 90.0, "decision": "apply", "reasons": ["fit"]})
+
+    with TestClient(app) as client:
+        # Attempted spoof on POST /api/jobs
+        r_manual = client.post(
+            "/api/jobs",
+            json={
+                "external_id": "manual-protected-1",
+                "title": "Spoofed Manual Role",
+                "company": "AttackerCo",
+                "location": "Delhi",
+                "source": "manual",
+                "description": "Should never overwrite ProtectedCo",
+                "_identity_trust": "verified_native",
+                "identity_trust": "verified_native",
+            },
+        )
+        assert r_manual.status_code == 200, r_manual.text
+        bm = r_manual.json()
+        assert bm["conflict_count"] == 1
+        assert bm["job_id"] != orig_id
+        assert bm["conflict"]["existing_job_id"] == orig_id
+        assert bm["conflict"]["saved_job_id"] == bm["job_id"]
+
+        # Attempted spoof on POST /api/jobs/save-analyzed
+        r_analyzed = client.post(
+            "/api/jobs/save-analyzed",
+            headers={"X-Candidate-Id": str(cand_id)},
+            json={
+                "job": {
+                    "external_id": "manual-protected-1",
+                    "title": "Spoofed Analyzed Role",
+                    "company": "AnalyzedAttackerCo",
+                    "location": "Mumbai",
+                    "source": "manual",
+                    "url": "https://example.com/spoofed",
+                    "description": "Python FastAPI role trying to hijack manual-protected-1 with 4+ years experience.",
+                    "_identity_trust": "verified_native",
+                    "identity_trust": "verified_native",
+                }
+            },
+        )
+        assert r_analyzed.status_code == 200, r_analyzed.text
+        ba = r_analyzed.json()
+        assert ba["conflict_count"] == 1
+        assert ba["job_id"] not in (orig_id, bm["job_id"])
+        assert ba["conflict"]["existing_job_id"] == orig_id
+
+    with get_conn() as conn:
+        orig_row = dict(conn.execute("SELECT * FROM jobs WHERE id=?", (orig_id,)).fetchone())
+        app_row = dict(conn.execute("SELECT * FROM applications WHERE candidate_id=?", (cand_id,)).fetchone())
+        match_orig = dict(conn.execute("SELECT * FROM matches WHERE candidate_id=? AND job_id=?", (cand_id, orig_id)).fetchone())
+        total_jobs = conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
+    assert total_jobs == 3
+    assert orig_row["company"] == "ProtectedCo"
+    assert orig_row["external_id"] == "manual-protected-1"
+    assert app_row["job_id"] == orig_id and app_row["notes"] == "Original app note"
+    assert match_orig["score"] == 90.0
+
+
+def test_b03_concurrent_imports_same_identity_atomic_no_overwrite(isolated_db: Path):
+    from concurrent.futures import ThreadPoolExecutor
+    from app.database import upsert_job_detailed
+    from app.identity import EXTERNAL_ID_TRUST_KEY, IdentityTrust
+
+    def worker(idx: int):
+        return upsert_job_detailed({
+            "external_id": "race:ext-1",
+            "source": "race",
+            "title": f"Concurrent Role {idx}",
+            "company": f"RaceCo {idx}",
+            "location": "Remote",
+            "description": f"Concurrent import payload number {idx}",
+            EXTERNAL_ID_TRUST_KEY: IdentityTrust.UNTRUSTED.value,
+        })
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(worker, range(6)))
+
+    job_ids = {int(r["job_id"]) for r in results}
+    assert len(job_ids) == 6
+    actions = [r["action"] for r in results]
+    assert actions.count("inserted") == 1
+    assert actions.count("conflict_inserted") == 5
+
+    with get_conn() as conn:
+        rows = [dict(r) for r in conn.execute("SELECT id, external_id, company FROM jobs ORDER BY id").fetchall()]
+    assert len(rows) == 6
+    assert sum(1 for r in rows if r["external_id"] == "race:ext-1") == 1
+    assert sum(1 for r in rows if r["external_id"].startswith("race:prov:")) == 5
+
+
+def test_b05_null_applied_at_never_fabricated_on_edits_restores_or_after_clear(isolated_db: Path):
+    cand_id = save_candidate({"name": "B05 User", "email": "b05@example.com", "skills": ["Python"]}, is_new=True)
+    job_hist = upsert_job({"external_id": "b05-hist", "title": "Hist Role", "company": "HistCo", "description": "JD"})
+    job_rest = upsert_job({"external_id": "b05-rest", "title": "Rest Role", "company": "RestCo", "description": "JD"})
+    job_clr = upsert_job({"external_id": "b05-clr", "title": "Clear Role", "company": "ClearCo", "description": "JD"})
+
+    # 1. Historical applied row with NULL applied_at
+    upsert_application(job_hist, {"status": "applied", "notes": "Legacy note", "applied_at": None}, candidate_id=cand_id)
+    with TestClient(app) as client:
+        assert client.patch(
+            f"/api/applications/{job_hist}",
+            headers={"X-Candidate-Id": str(cand_id)},
+            json={"notes": "Updated legacy note"},
+        ).status_code == 200
+        assert client.patch(
+            f"/api/applications/{job_hist}",
+            headers={"X-Candidate-Id": str(cand_id)},
+            json={"status": "applied", "recruiter_name": "Meera"},
+        ).status_code == 200
+        assert get_application_by_job(job_hist, candidate_id=cand_id)["applied_at"] is None
+
+        # 2. Restored row with NULL applied_at followed by notes update
+        client.post(f"/api/applications/{job_rest}", headers={"X-Candidate-Id": str(cand_id)}, json={"status": "saved"})
+        client.delete(f"/api/applications/{job_rest}", headers={"X-Candidate-Id": str(cand_id)})
+        r_res = client.post(
+            f"/api/applications/{job_rest}/restore",
+            headers={"X-Candidate-Id": str(cand_id)},
+            json={"status": "applied"},
+        )
+        assert r_res.status_code == 200
+        client.patch(
+            f"/api/applications/{job_rest}",
+            headers={"X-Candidate-Id": str(cand_id)},
+            json={"notes": "Post-restore note"},
+        )
+        assert get_application_by_job(job_rest, candidate_id=cand_id)["applied_at"] is None
+
+        # 3. Explicit PATCH clear followed by unrelated updates keeps applied_at NULL
+        r_c = client.post(f"/api/applications/{job_clr}", headers={"X-Candidate-Id": str(cand_id)}, json={"status": "applied"})
+        assert r_c.json()["applied_at"]
+        r_cleared = client.patch(
+            f"/api/applications/{job_clr}",
+            headers={"X-Candidate-Id": str(cand_id)},
+            json={"applied_at": None},
+        )
+        assert r_cleared.status_code == 200
+        client.patch(
+            f"/api/applications/{job_clr}",
+            headers={"X-Candidate-Id": str(cand_id)},
+            json={"notes": "Note after clear", "status": "applied"},
+        )
+        assert get_application_by_job(job_clr, candidate_id=cand_id)["applied_at"] is None
+
+
+def test_b03_concurrent_restoration_produces_single_restored_event(isolated_db: Path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    cand_id = save_candidate({"name": "B03 Restore", "email": "b03res@example.com", "skills": ["Go"]}, is_new=True)
+    job_id = upsert_job({"external_id": "b03-restore-1", "title": "Go Eng", "company": "ConcCo", "description": "Go JD"})
+    upsert_application(job_id, {"status": "applied", "notes": "Keep me", "applied_at": "2026-10-01T10:00:00+00:00"}, candidate_id=cand_id)
+    assert soft_delete_application(job_id, candidate_id=cand_id) is True
+
+    def restore_worker(_idx: int):
+        return upsert_application(job_id, {"status": "screening"}, candidate_id=cand_id, allow_restore=True)
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        actions = list(pool.map(restore_worker, range(6)))
+
+    assert actions.count("restored") == 1
+    assert actions.count("updated") == 5
+
+    with get_conn() as conn:
+        rows = [dict(r) for r in conn.execute("SELECT * FROM applications WHERE candidate_id=? AND job_id=?", (cand_id, job_id)).fetchall()]
+        restored_cnt = conn.execute(
+            "SELECT COUNT(*) FROM application_events WHERE application_id=? AND event_type='restored'",
+            (rows[0]["id"],),
+        ).fetchone()[0]
+    assert len(rows) == 1
+    assert rows[0]["is_deleted"] == 0
+    assert rows[0]["notes"] == "Keep me"
+    assert rows[0]["applied_at"] == "2026-10-01T10:00:00+00:00"
+    assert restored_cnt == 1
+
+
+def test_sec8_invalid_explicit_candidate_id_never_falls_back_to_default(isolated_db: Path):
+    default_cand = save_candidate({"name": "Default User", "email": "default@example.com", "skills": ["Python"]}, is_new=True)
+    job_id = upsert_job({"external_id": "sec8-job-1", "title": "SWE", "company": "SecCo", "description": "Python JD"})
+    upsert_application(job_id, {"status": "saved", "notes": "Default user note"}, candidate_id=default_cand)
+
+    with TestClient(app) as client:
+        # Invalid query param candidate_id on PATCH / restore / import-browser -> 404
+        assert client.patch(f"/api/applications/{job_id}?candidate_id=99999", json={"notes": "Hijack"}).status_code == 404
+        assert client.post(f"/api/applications/{job_id}/restore?candidate_id=99999", json={"status": "applied"}).status_code == 404
+        assert client.post("/api/jobs/import-browser?candidate_id=99999", json={"source": "naukri", "content": "x"}).status_code == 404
+
+        # Invalid numeric X-Candidate-Id header -> 404; non-integer header -> 400
+        assert client.patch(f"/api/applications/{job_id}", headers={"X-Candidate-Id": "99999"}, json={"notes": "Hijack"}).status_code == 404
+        assert client.post(f"/api/applications/{job_id}/restore", headers={"X-Candidate-Id": "99999"}, json={"status": "applied"}).status_code == 404
+        assert client.patch(f"/api/applications/{job_id}", headers={"X-Candidate-Id": "not-an-int"}, json={"notes": "Hijack"}).status_code == 400
+        assert client.post(f"/api/applications/{job_id}/restore", headers={"X-Candidate-Id": "abc"}, json={"status": "applied"}).status_code == 400
+
+    # Default candidate's record must be completely untouched
+    app_rec = get_application_by_job(job_id, candidate_id=default_cand)
+    assert app_rec["notes"] == "Default user note"
+    assert app_rec["status"] == "saved"
+
+
+def test_b02_import_url_response_reports_counts_and_conflicts(isolated_db: Path, monkeypatch: pytest.MonkeyPatch):
+    upsert_job({
+        "external_id": "json:feed-10",
+        "source": "json",
+        "title": "Existing Feed Role",
+        "company": "OldFeed",
+        "location": "Remote",
+        "description": "Existing feed job",
+    })
+    feed_payload = json.dumps([
+        {"id": "feed-10", "title": "Recycled Feed Role", "company": "NewFeed", "location": "Remote", "description": "Different job reusing id"},
+        {"id": "feed-11", "title": "Fresh Feed Role", "company": "FreshFeed", "location": "Remote", "description": "New job"},
+        {"id": "feed-11", "title": "Fresh Feed Role", "company": "FreshFeed", "location": "Remote", "description": "New job"},
+    ])
+    mock_resp = MagicMock()
+    mock_resp.text = feed_payload
+    mock_resp.raise_for_status = MagicMock()
+    monkeypatch.setattr(httpx, "get", lambda url, **kwargs: mock_resp)
+
+    with TestClient(app) as client:
+        # Note: import_json_url scopes by feed URL context, so seed the context-matched ID to force a recycled-GUID conflict!
+        from app.ingestion import _build_source_context_tag
+        feed_url = "https://feeds.example/jobs.json"
+        _ctx_norm, ctx_tag = _build_source_context_tag(feed_url)
+        existing_ctx_id = upsert_job({
+            "external_id": f"json:{ctx_tag}:feed-10",
+            "source": "json",
+            "title": "Old Guided Role",
+            "company": "OldFeed",
+            "location": "Remote",
+            "description": "Previously stored under same feed GUID",
+        })
+
+        r = client.post("/api/jobs/import-url", json={"url": feed_url, "format": "json"})
+        assert r.status_code == 200, r.text
+        body = r.json()
+
+    assert body["imported_count"] == 1
+    assert body["exact_duplicate_count"] == 1
+    assert body["conflict_count"] == 1
+    assert body["skipped_count"] == 1
+    assert len(body["conflict_details"]) == 1
+    assert body["conflict_details"][0]["existing_job_id"] == existing_ctx_id
+    assert body["conflict_details"][0]["saved_job_id"] != existing_ctx_id
+    assert body["conflict_details"][0]["reason"] == "untrusted_external_id_conflict"
+    assert get_job(existing_ctx_id)["title"] == "Old Guided Role"
 
 

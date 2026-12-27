@@ -12,6 +12,7 @@ import httpx
 from lxml import html as lxml_html
 
 from ..config import settings
+from ..identity import IdentityTrust
 from ..ingestion import import_json_url, import_rss_url
 from ..parsing import extract_experience_requirement, extract_skills, format_experience_requirement
 from .base import JobSource, NormalizedJob
@@ -159,6 +160,7 @@ class RSSJSONFeedSource(JobSource):
         tags: list[str] | None = None,
         employment_type: str = "full-time",
         raw_extra: dict[str, Any] | None = None,
+        identity_trust: str = IdentityTrust.UNTRUSTED.value,
     ) -> NormalizedJob:
         clean_desc = _strip_html(description)
         tag_text = " ".join(str(t) for t in (tags or []))
@@ -183,6 +185,7 @@ class RSSJSONFeedSource(JobSource):
             salary=salary.strip(),
             skills=extracted_skills,
             raw_data=raw_meta,
+            identity_trust=identity_trust,
         )
 
     def _fetch_one_feed(
@@ -219,11 +222,14 @@ class RSSJSONFeedSource(JobSource):
                         raw_meta["availability_status"] = "closed"
                         raw_meta["closed_reason"] = "Feed listing marked closed/inactive."
                     comp_str = str(j.get("company") or "")
-                    ext_suffix = j.get("id") or _stable_id_hash(f"{title}|{comp_str}", 12)
+                    native_id = j.get("id")
+                    has_native_id = native_id is not None and str(native_id).strip() != ""
+                    ext_suffix = native_id if has_native_id else _stable_id_hash(f"{title}|{comp_str}", 12)
                     jobs.append(
                         self._build_job(
                             feed_name=name,
                             external_id=f"remoteok-{ext_suffix}",
+                            identity_trust=IdentityTrust.VERIFIED_NATIVE.value if has_native_id else IdentityTrust.UNTRUSTED.value,
                             title=title,
                             company=comp_str,
                             location=loc,
@@ -253,6 +259,7 @@ class RSSJSONFeedSource(JobSource):
                         self._build_job(
                             feed_name=name,
                             external_id=f"remotive-{j.get('id')}",
+                            identity_trust=IdentityTrust.VERIFIED_NATIVE.value if j.get("id") is not None and str(j.get("id")).strip() != "" else IdentityTrust.UNTRUSTED.value,
                             title=title,
                             company=str(j.get("company_name") or ""),
                             location=loc,
@@ -289,6 +296,7 @@ class RSSJSONFeedSource(JobSource):
                         self._build_job(
                             feed_name=name,
                             external_id=f"jobicy-{j.get('id')}",
+                            identity_trust=IdentityTrust.VERIFIED_NATIVE.value if j.get("id") is not None and str(j.get("id")).strip() != "" else IdentityTrust.UNTRUSTED.value,
                             title=title,
                             company=str(j.get("companyName") or ""),
                             location=loc,
@@ -330,6 +338,7 @@ class RSSJSONFeedSource(JobSource):
                         self._build_job(
                             feed_name=name,
                             external_id=ext_id,
+                            identity_trust=IdentityTrust.TRUSTED_SCOPED.value if guid.strip() else IdentityTrust.UNTRUSTED.value,
                             title=title,
                             company=comp_str,
                             location=loc,
@@ -367,6 +376,7 @@ class RSSJSONFeedSource(JobSource):
                         self._build_job(
                             feed_name=name,
                             external_id=f"wwr-{_stable_id_hash(guid or f'{comp}|{title}')}",
+                            identity_trust=IdentityTrust.TRUSTED_SCOPED.value if guid.strip() else IdentityTrust.UNTRUSTED.value,
                             title=title,
                             company=comp,
                             location=loc,
@@ -397,11 +407,13 @@ class RSSJSONFeedSource(JobSource):
                         else ("Remote" if is_rem else raw_loc)
                     )
                     comp_str = str(j.get("company_name") or "")
-                    ext_suffix = j.get("slug") or _stable_id_hash(f"{comp_str}|{title}", 12)
+                    native_slug = str(j.get("slug") or "").strip()
+                    ext_suffix = native_slug or _stable_id_hash(f"{comp_str}|{title}", 12)
                     jobs.append(
                         self._build_job(
                             feed_name=name,
                             external_id=f"arbeitnow-{ext_suffix}",
+                            identity_trust=IdentityTrust.VERIFIED_NATIVE.value if native_slug else IdentityTrust.UNTRUSTED.value,
                             title=title,
                             company=comp_str,
                             location=loc,
@@ -440,6 +452,7 @@ class RSSJSONFeedSource(JobSource):
                         self._build_job(
                             feed_name=name,
                             external_id=f"workingnomads-{_stable_id_hash(j_url or f'{comp_str}|{title}')}",
+                            identity_trust=IdentityTrust.TRUSTED_SCOPED.value if j_url.strip() else IdentityTrust.UNTRUSTED.value,
                             title=title,
                             company=comp_str,
                             location=loc,

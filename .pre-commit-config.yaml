@@ -1,0 +1,13 @@
+# Official Gitleaks pre-commit configuration for secret scanning before commits.
+# Uses the Homebrew-installed system `gitleaks` binary (`gitleaks-system`).
+# Install tools with: `brew install pre-commit gitleaks`
+# Activate hook with: `pre-commit install`
+# Alternative official hook IDs from gitleaks/gitleaks:
+#   - `gitleaks` (builds/runs via Go toolchain)
+#   - `gitleaks-docker` (runs via Docker image)
+repos:
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.30.1
+    hooks:
+      - id: gitleaks-system
+        pass_filenames: false

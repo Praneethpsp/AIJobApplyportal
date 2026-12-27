@@ -48,6 +48,7 @@ export default function ImportModal({
   isImporting,
   onNavigateTab,
   onJobSaved,
+  onViewJobDetail,
   showToast,
 }) {
   const [tab, setTab] = useState('links'); // 'links' | 'bulk' | 'single'
@@ -768,49 +769,60 @@ export default function ImportModal({
               </div>
             )}
 
-            {bulkResult && !bulkResult.is_all_duplicates && (
+            {bulkResult && !bulkResult.is_all_duplicates && (() => {
+              const importedCnt = bulkResult.imported_count ?? bulkResult.newly_saved ?? 0;
+              const dupCnt = bulkResult.exact_duplicate_count ?? bulkResult.duplicates_skipped ?? 0;
+              const conflictCnt = bulkResult.conflict_count ?? 0;
+              const conflictItems = bulkResult.conflict_details || bulkResult.conflicts || [];
+              const skippedCnt = bulkResult.skipped_count ?? (dupCnt + (bulkResult.location_rejected || 0));
+              const hasConflicts = conflictCnt > 0;
+              return (
               <div
                 style={{
                   margin: '14px 0',
                   padding: '14px 16px',
                   borderRadius: 'var(--radius-sm)',
-                  background: 'rgba(16, 185, 129, 0.1)',
-                  border: '1px solid rgba(16, 185, 129, 0.3)',
+                  background: hasConflicts ? 'rgba(245, 158, 11, 0.08)' : 'rgba(16, 185, 129, 0.1)',
+                  border: `1px solid ${hasConflicts ? 'rgba(245, 158, 11, 0.35)' : 'rgba(16, 185, 129, 0.3)'}`,
                 }}
               >
-                <div style={{ fontWeight: 700, color: 'var(--success)', display: 'flex', alignItems: 'center', gap: '8px', fontSize: '14px' }}>
-                  <CheckCircle2 size={18} />
-                  <span>Successfully Ingested {bulkResult.newly_saved} New {bulkResult.newly_saved === 1 ? 'Job' : 'Jobs'}</span>
+                <div style={{ fontWeight: 700, color: hasConflicts ? 'var(--warning)' : 'var(--success)', display: 'flex', alignItems: 'center', gap: '8px', fontSize: '14px' }}>
+                  {hasConflicts ? <AlertTriangle size={18} /> : <CheckCircle2 size={18} />}
+                  <span>
+                    {hasConflicts
+                      ? `Imported ${importedCnt} New ${importedCnt === 1 ? 'Job' : 'Jobs'} · ${conflictCnt} ${conflictCnt === 1 ? 'Conflict' : 'Conflicts'} Saved Separately`
+                      : `Successfully Imported ${importedCnt} New ${importedCnt === 1 ? 'Job' : 'Jobs'}`}
+                  </span>
                 </div>
                 <div className="grid-cols-4" style={{ textAlign: 'center', margin: '12px 0 8px', gap: '8px' }}>
                   <div style={{ background: 'var(--bg-input)', padding: '8px', borderRadius: '4px' }}>
-                    <b style={{ fontSize: '16px' }}>{bulkResult.newly_saved}</b>
-                    <div style={{ fontSize: '11px', color: 'var(--text-muted)' }}>Newly Saved</div>
+                    <b style={{ fontSize: '16px', color: 'var(--success)' }}>{importedCnt}</b>
+                    <div style={{ fontSize: '11px', color: 'var(--text-muted)' }}>Imported</div>
                   </div>
                   <div style={{ background: 'var(--bg-input)', padding: '8px', borderRadius: '4px' }}>
-                    <b style={{ fontSize: '16px', color: 'var(--success)' }}>{bulkResult.passed_hard_gates}</b>
-                    <div style={{ fontSize: '11px', color: 'var(--text-muted)' }}>Passed Gates</div>
+                    <b style={{ fontSize: '16px', color: 'var(--warning)' }}>{dupCnt}</b>
+                    <div style={{ fontSize: '11px', color: 'var(--text-muted)' }}>Exact Duplicates</div>
                   </div>
                   <div style={{ background: 'var(--bg-input)', padding: '8px', borderRadius: '4px' }}>
-                    <b style={{ fontSize: '16px', color: 'var(--danger)' }}>
-                      {bulkResult.ignored_count ?? (
-                        (bulkResult.skill_rejected || 0)
-                        + (bulkResult.experience_rejected || 0)
-                        + (bulkResult.freshness_rejected || 0)
-                        + (bulkResult.ctc_rejected || 0)
-                        + (bulkResult.insufficient_jd || 0)
-                        + (bulkResult.other_rejected || 0)
-                      )}
-                    </b>
-                    <div style={{ fontSize: '11px', color: 'var(--text-muted)' }}>Ignored / Gated</div>
+                    <b style={{ fontSize: '16px', color: conflictCnt > 0 ? '#fbbf24' : 'var(--text-muted)' }}>{conflictCnt}</b>
+                    <div style={{ fontSize: '11px', color: 'var(--text-muted)' }}>Conflicts</div>
                   </div>
                   <div style={{ background: 'var(--bg-input)', padding: '8px', borderRadius: '4px' }}>
-                    <b style={{ fontSize: '16px', color: 'var(--warning)' }}>{bulkResult.duplicates_skipped}</b>
-                    <div style={{ fontSize: '11px', color: 'var(--text-muted)' }}>Duplicates Skipped</div>
+                    <b style={{ fontSize: '16px' }}>{skippedCnt}</b>
+                    <div style={{ fontSize: '11px', color: 'var(--text-muted)' }}>Skipped</div>
                   </div>
                 </div>
                 <div style={{ fontSize: '11px', color: 'var(--text-muted)', marginBottom: '12px' }}>
-                  Location Filtered: {bulkResult.location_rejected}
+                  Passed Gates: {bulkResult.passed_hard_gates}
+                  {' · '}Ignored / Gated: {bulkResult.ignored_count ?? (
+                    (bulkResult.skill_rejected || 0)
+                    + (bulkResult.experience_rejected || 0)
+                    + (bulkResult.freshness_rejected || 0)
+                    + (bulkResult.ctc_rejected || 0)
+                    + (bulkResult.insufficient_jd || 0)
+                    + (bulkResult.other_rejected || 0)
+                  )}
+                  {' · '}Location Filtered: {bulkResult.location_rejected}
                   {' · '}Skill Rejected: {bulkResult.skill_rejected}
                   {' · '}Exp Rejected: {bulkResult.experience_rejected}
                   {bulkResult.freshness_rejected > 0 ? ` · Freshness Rejected: ${bulkResult.freshness_rejected}` : ''}
@@ -818,6 +830,81 @@ export default function ImportModal({
                   {' · '}Insufficient JD: {bulkResult.insufficient_jd}
                   {bulkResult.other_rejected > 0 ? ` · Other Gated: ${bulkResult.other_rejected}` : ''}
                 </div>
+                {conflictItems.length > 0 && (
+                  <div
+                    role="alert"
+                    style={{
+                      marginBottom: '12px',
+                      padding: '10px 12px',
+                      borderRadius: '6px',
+                      background: 'rgba(15, 23, 42, 0.55)',
+                      border: '1px solid rgba(245, 158, 11, 0.35)',
+                    }}
+                  >
+                    <div style={{ fontSize: '12.5px', fontWeight: 700, color: '#fbbf24', marginBottom: '4px' }}>
+                      Identity Conflicts (Not Merged — Existing Jobs Untouched)
+                    </div>
+                    <div style={{ fontSize: '11.5px', color: 'var(--text-secondary)', marginBottom: '8px', lineHeight: 1.45 }}>
+                      These listings reused an identifier that already belongs to a different job. They were saved separately under a provisional ID rather than merged or treated as duplicates.
+                    </div>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                      {conflictItems.map((cf, idx) => (
+                        <div
+                          key={`${cf.provisional_external_id || cf.supplied_external_id || 'cf'}-${idx}`}
+                          style={{
+                            fontSize: '12px',
+                            padding: '8px 10px',
+                            borderRadius: '6px',
+                            background: 'var(--bg-input)',
+                            border: '1px solid rgba(245, 158, 11, 0.25)',
+                            display: 'flex',
+                            justifyContent: 'space-between',
+                            alignItems: 'center',
+                            gap: '8px',
+                            flexWrap: 'wrap',
+                          }}
+                        >
+                          <div>
+                            <strong style={{ color: '#f8fafc' }}>{cf.title || 'Untitled role'}</strong>
+                            <span style={{ color: 'var(--text-muted)' }}>
+                              {' '}· {cf.company || 'Unknown'}
+                              {cf.row_index ? ` · Row #${cf.row_index}` : ''}
+                              {cf.supplied_external_id ? ` · ID: ${cf.supplied_external_id}` : ''}
+                            </span>
+                            <div style={{ fontSize: '11px', color: '#fde68a', marginTop: '3px' }}>
+                              Saved separately (provisional record)
+                              {cf.existing_job_id ? ` · Existing Job #${cf.existing_job_id} left untouched` : ''}
+                              {cf.reason ? ` · Reason: ${cf.reason}` : ''}
+                              {(cf.mismatched_fields || []).length > 0 ? ` (${cf.mismatched_fields.join(', ')})` : ''}
+                            </div>
+                          </div>
+                          {onViewJobDetail && (cf.existing_job_id || cf.saved_job_id) && (
+                            <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                              {cf.existing_job_id && (
+                                <button
+                                  type="button"
+                                  className="btn btn-outline btn-small"
+                                  onClick={() => onViewJobDetail(cf.existing_job_id)}
+                                >
+                                  Inspect Existing #{cf.existing_job_id}
+                                </button>
+                              )}
+                              {cf.saved_job_id && (
+                                <button
+                                  type="button"
+                                  className="btn btn-outline btn-small"
+                                  onClick={() => onViewJobDetail(cf.saved_job_id)}
+                                >
+                                  Inspect Saved #{cf.saved_job_id}
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
                 {(bulkResult.parsed_jobs || []).length > 0 && (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', marginBottom: '12px' }}>
                     {bulkResult.parsed_jobs.map((pj) => (
@@ -879,7 +966,8 @@ export default function ImportModal({
                   </button>
                 </div>
               </div>
-            )}
+              );
+            })()}
 
             {bulkError && (
               <div

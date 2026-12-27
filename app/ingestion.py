@@ -13,8 +13,41 @@ import httpx
 from xml.etree import ElementTree as ET
 
 from .deduplication import canonicalize_url, generate_dedup_key, generate_canonical_job_key
+from .identity import EXTERNAL_ID_TRUST_KEY, IdentityTrust
 from .parsing import extract_experience_requirement, extract_skills, format_experience_requirement
 from .salary_estimator import extract_stated_salary
+
+
+def _build_parser_sha256_id(
+    source: str,
+    *,
+    company: str = "",
+    title: str = "",
+    location: str = "",
+    url: str = "",
+    application_url: str = "",
+    posted_at: Any = None,
+    salary: str = "",
+    description: str = "",
+    supplied_id: str = "",
+) -> str:
+    ns = _normalize_id_namespace(source, "import")
+    basis = {
+        "namespace": ns,
+        "supplied_id": _normalize_id_component(supplied_id),
+        "company": _normalize_id_component(company),
+        "title": _normalize_id_component(title),
+        "location": _normalize_id_component(location),
+        "url": canonicalize_url(url),
+        "application_url": canonicalize_url(application_url),
+        "posted_at": _normalize_id_component(posted_at),
+        "salary": _normalize_id_component(salary),
+        "description": _normalize_id_component(description),
+    }
+    digest = hashlib.sha256(
+        json.dumps(basis, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()[:24]
+    return f"{ns}:sha256:{digest}"
 
 
 def _normalize_id_namespace(value: str | None, fallback: str) -> str:
@@ -81,7 +114,8 @@ def _build_import_external_id(
     posted_at: Any = None,
     salary: str = "",
     description: str = "",
-) -> tuple[str, bool]:
+) -> tuple[str, IdentityTrust]:
+    """Build a scoped import external_id. Always UNTRUSTED because source_context scopes but does not verify authenticity."""
     ns = _normalize_id_namespace(source, default_namespace)
     ctx_norm, ctx_tag = _build_source_context_tag(source_context)
     prefix = f"{ns}:{ctx_tag}" if ctx_tag else ns
@@ -89,7 +123,7 @@ def _build_import_external_id(
     raw_id = _first_non_empty_id(supplied_id)
     if raw_id:
         suffix = _strip_matching_namespace_prefix(raw_id, ns, ctx_tag)
-        return f"{prefix}:{suffix}", bool(ctx_tag)
+        return f"{prefix}:{suffix}", IdentityTrust.UNTRUSTED
 
     basis = {
         "namespace": ns,
@@ -106,7 +140,7 @@ def _build_import_external_id(
     digest = hashlib.sha256(
         json.dumps(basis, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()[:24]
-    return f"{prefix}:sha256:{digest}", bool(ctx_tag)
+    return f"{prefix}:sha256:{digest}", IdentityTrust.UNTRUSTED
 
 
 def import_csv(text: str, source_context: str = "") -> list[dict[str, Any]]:
@@ -123,7 +157,7 @@ def import_csv(text: str, source_context: str = "") -> list[dict[str, Any]]:
         posted_at = row.get("posted_at") or None
         salary = str(row.get("salary") or "")
         dedup_key = generate_dedup_key(company, title, location, description)
-        external_id, id_context_trusted = _build_import_external_id(
+        external_id, id_trust = _build_import_external_id(
             source=source,
             default_namespace="csv",
             supplied_id=row.get("external_id"),
@@ -140,7 +174,7 @@ def import_csv(text: str, source_context: str = "") -> list[dict[str, Any]]:
 
         rows.append({
             "external_id": external_id,
-            "_external_id_trusted": id_context_trusted,
+            EXTERNAL_ID_TRUST_KEY: id_trust.value,
             "dedup_key": dedup_key,
             "title": title,
             "company": company,
@@ -180,7 +214,7 @@ def import_json(text: str, source_context: str = "") -> list[dict[str, Any]]:
         salary = str(item.get("salary") or "")
         dedup_key = generate_dedup_key(company, title, location, description)
         supplied_id = _first_non_empty_id(item.get("external_id"), item.get("id"))
-        external_id, id_context_trusted = _build_import_external_id(
+        external_id, id_trust = _build_import_external_id(
             source=source,
             default_namespace="json",
             supplied_id=supplied_id,
@@ -197,7 +231,7 @@ def import_json(text: str, source_context: str = "") -> list[dict[str, Any]]:
 
         result.append({
             "external_id": external_id,
-            "_external_id_trusted": id_context_trusted,
+            EXTERNAL_ID_TRUST_KEY: id_trust.value,
             "dedup_key": dedup_key,
             "title": title,
             "company": company,
@@ -245,7 +279,7 @@ def import_rss_url(url: str) -> list[dict[str, Any]]:
         supplied_id = child_text(("guid", "id", "{http://www.w3.org/2005/Atom}id"))
         company = child_text(("author", "{http://www.w3.org/2005/Atom}name"))
         dedup_key = generate_dedup_key(company, title, "", description)
-        external_id, id_context_trusted = _build_import_external_id(
+        external_id, id_trust = _build_import_external_id(
             source="rss",
             default_namespace="rss",
             supplied_id=supplied_id,
@@ -262,7 +296,7 @@ def import_rss_url(url: str) -> list[dict[str, Any]]:
 
         jobs.append({
             "external_id": external_id,
-            "_external_id_trusted": id_context_trusted,
+            EXTERNAL_ID_TRUST_KEY: id_trust.value,
             "dedup_key": dedup_key,
             "title": title,
             "company": company,
@@ -495,11 +529,22 @@ def _parse_single_full_jd(text: str, default_source: str, is_noise: Any) -> dict
     elif "hybrid" in low_desc:
         work_mode = "hybrid"
 
-    comp_slug = re.sub(r"[^a-z0-9]+", "-", company.lower()).strip("-") or source
-    ext_id = f"{comp_slug}-{external_job_id}" if external_job_id else f"{source}-{hashlib.md5(f'{company}:{title}:{text[:120]}'.lower().encode('utf-8')).hexdigest()[:16]}"
+    ext_id = _build_parser_sha256_id(
+        source,
+        company=company,
+        title=title,
+        location=location,
+        url=job_url,
+        application_url=job_url,
+        posted_at=posted_at,
+        salary=salary,
+        description=description,
+        supplied_id=external_job_id,
+    )
 
     return {
         "external_id": ext_id,
+        EXTERNAL_ID_TRUST_KEY: IdentityTrust.UNTRUSTED.value,
         "dedup_key": generate_dedup_key(company, title, location, description),
         "canonical_key": generate_canonical_job_key(company, title, location, job_url),
         "title": title,
@@ -629,9 +674,19 @@ def parse_browser_page_content(content: str, default_source: str = "naukri") -> 
                     
                     dedup_key = generate_dedup_key(company, title, location, desc)
                     canonical_key = generate_canonical_job_key(company, title, location, url)
-                    det_hash = hashlib.md5(f"{company}:{title}:{location}".lower().encode("utf-8")).hexdigest()[:16]
+                    ext_id = _build_parser_sha256_id(
+                        "naukri",
+                        company=company,
+                        title=title,
+                        location=location,
+                        url=url,
+                        application_url=url,
+                        salary=salary,
+                        description=desc,
+                    )
                     extracted.append({
-                        "external_id": f"naukri-{det_hash}",
+                        "external_id": ext_id,
+                        EXTERNAL_ID_TRUST_KEY: IdentityTrust.UNTRUSTED.value,
                         "dedup_key": dedup_key,
                         "canonical_key": canonical_key,
                         "title": title,
@@ -677,9 +732,19 @@ def parse_browser_page_content(content: str, default_source: str = "naukri") -> 
                     
                     dedup_key = generate_dedup_key(company, title, location, desc)
                     canonical_key = generate_canonical_job_key(company, title, location, url)
-                    det_hash = hashlib.md5(f"{company}:{title}:{location}".lower().encode("utf-8")).hexdigest()[:16]
+                    ext_id = _build_parser_sha256_id(
+                        "indeed",
+                        company=company,
+                        title=title,
+                        location=location,
+                        url=url,
+                        application_url=url,
+                        salary=salary,
+                        description=desc,
+                    )
                     extracted.append({
-                        "external_id": f"indeed-{det_hash}",
+                        "external_id": ext_id,
+                        EXTERNAL_ID_TRUST_KEY: IdentityTrust.UNTRUSTED.value,
                         "dedup_key": dedup_key,
                         "canonical_key": canonical_key,
                         "title": title,
@@ -791,10 +856,18 @@ def parse_browser_page_content(content: str, default_source: str = "naukri") -> 
 
             dedup_key = generate_dedup_key(company, title, location, full_desc)
             canonical_key = generate_canonical_job_key(company, title, location, "")
-            det_hash = hashlib.md5(f"{company}:{title}:{location}".lower().encode("utf-8")).hexdigest()[:16]
+            ext_id = _build_parser_sha256_id(
+                default_source,
+                company=company,
+                title=title,
+                location=location,
+                salary=salary,
+                description=full_desc,
+            )
 
             extracted_stream.append({
-                "external_id": f"{default_source}-{det_hash}",
+                "external_id": ext_id,
+                EXTERNAL_ID_TRUST_KEY: IdentityTrust.UNTRUSTED.value,
                 "dedup_key": dedup_key,
                 "canonical_key": canonical_key,
                 "title": title,
@@ -836,9 +909,19 @@ def parse_browser_page_content(content: str, default_source: str = "naukri") -> 
 
             dedup_key = generate_dedup_key(company, title, location, desc)
             canonical_key = generate_canonical_job_key(company, title, location, url)
-            det_hash = hashlib.md5(f"{company}:{title}:{location}".lower().encode("utf-8")).hexdigest()[:16]
+            ext_id = _build_parser_sha256_id(
+                default_source,
+                company=company,
+                title=title,
+                location=location,
+                url=url,
+                application_url=url,
+                salary=salary,
+                description=desc,
+            )
             extracted_blocks.append({
-                "external_id": f"{default_source}-{det_hash}",
+                "external_id": ext_id,
+                EXTERNAL_ID_TRUST_KEY: IdentityTrust.UNTRUSTED.value,
                 "dedup_key": dedup_key,
                 "canonical_key": canonical_key,
                 "title": title,

@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import re
 from typing import Any
 from urllib.parse import urlencode
 
 import httpx
 
+from ..identity import IdentityTrust, is_ascii_digits
 from ..ingestion_core.http_client import Tier1HttpClient
 from ..parsing import extract_skills
 from ..portal_config import get_portal_config
@@ -18,6 +20,10 @@ logger = logging.getLogger(__name__)
 _SEARCH_ENDPOINT = "https://prod-warmachine.talent500.co/api/v3/jobs/search/"
 _BASE_ORIGIN = "https://talent500.com"
 _REMOTE_TOKENS = ("remote", "work from home", "wfh", "anywhere", "worldwide", "global")
+_TALENT500_UUID_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    re.IGNORECASE,
+)
 
 # Verified Talent500 `job_sub_category` taxonomy mapping
 _ROLE_TO_SUBCATEGORY_RULES: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
@@ -213,9 +219,15 @@ def parse_talent500_jobs(payload: Any, *, source_name: str = "talent500") -> lis
 
         if raw_id:
             ext_id = f"talent500-{raw_id}"
+            id_trust = (
+                IdentityTrust.VERIFIED_NATIVE.value
+                if (is_ascii_digits(raw_id) or _TALENT500_UUID_RE.fullmatch(raw_id) is not None)
+                else IdentityTrust.UNTRUSTED.value
+            )
         else:
             digest = hashlib.sha256(f"{title}|{company}|{slug}".lower().encode("utf-8")).hexdigest()[:12]
             ext_id = f"talent500-{digest}"
+            id_trust = IdentityTrust.UNTRUSTED.value
         if ext_id in seen_ids:
             continue
         seen_ids.add(ext_id)
@@ -300,6 +312,7 @@ def parse_talent500_jobs(payload: Any, *, source_name: str = "talent500") -> lis
                 salary="",  # Talent500 search cards do not expose compensation -> undisclosed
                 skills=extracted_skills,
                 raw_data=raw_meta,
+                identity_trust=id_trust,
             )
         )
     return jobs

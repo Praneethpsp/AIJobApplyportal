@@ -138,74 +138,326 @@ def generate_dedup_key(company: str, title: str, location: str, description: str
     return hashlib.sha256(desc_clean.encode("utf-8")).hexdigest()[:24]
 
 
-def deduplicate_jobs(jobs: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
+def deduplicate_jobs_detailed(
+    jobs: list[dict[str, Any]],
+    *,
+    strict_imports: bool = False,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """
-    Deduplicate a list of jobs in memory based on:
-    1. external_id
-    2. canonical URL
-    3. dedup_key (company + title + location)
-    
-    Also sanitizes job descriptions through PostingGuard.
-    Returns: (unique_jobs, duplicate_count)
+    Content-aware deduplication:
+    - Exact duplicates (matching identity + normalized content) are collapsed safely.
+    - Same-source trusted duplicates (VERIFIED_NATIVE or TRUSTED_SCOPED) sharing an external_id
+      with updated/richer descriptions are merged deterministically, keeping the richer description
+      and non-empty metadata without minting provisional IDs (unless core identity fields conflict).
+    - Conflicting records sharing the same external_id (including all UNTRUSTED IDs, cross-source
+      collisions, or unrelated records) are NEVER dropped: they are assigned deterministic provisional
+      IDs (marked UNTRUSTED) and reported in conflict_details.
+    - In strict_imports=True mode, records are NEVER auto-merged solely by company+title+location (dedup_key).
     """
-    seen_ids: set[str] = set()
-    seen_urls: set[str] = set()
-    seen_keys: set[str] = set()
-    
-    unique_jobs: list[dict[str, Any]] = []
-    duplicate_count = 0
+    from .identity import (
+        EXTERNAL_ID_TRUST_KEY,
+        IdentityTrust,
+        build_provisional_external_id,
+        find_job_content_mismatches,
+        is_trusted_identity,
+        normalize_identity_text,
+        normalize_identity_trust,
+    )
 
-    for job in jobs:
-        ext_id = job.get("external_id")
-        raw_url = job.get("url") or job.get("application_url") or ""
+    seen_by_ext_id: dict[str, dict[str, Any]] = {}
+    seen_by_url: dict[str, dict[str, Any]] = {}
+    seen_by_dedup_key: dict[str, dict[str, Any]] = {}
+
+    unique_jobs: list[dict[str, Any]] = []
+    exact_duplicate_count = 0
+    conflict_details: list[dict[str, Any]] = []
+    ambiguous_count = 0
+    seen_ambiguous_keys: set[str] = set()
+
+    def _merge_source(existing_job: dict[str, Any], src: Any) -> None:
+        if not src:
+            return
+        if "all_sources" not in existing_job:
+            existing_job["all_sources"] = [existing_job.get("source")] if existing_job.get("source") else []
+        if src not in existing_job["all_sources"]:
+            existing_job["all_sources"].append(src)
+
+    def _can_merge_trusted_same_id(
+        existing_job: dict[str, Any],
+        incoming_job: dict[str, Any],
+    ) -> bool:
+        existing_src = normalize_identity_text(existing_job.get("source"))
+        incoming_src = normalize_identity_text(incoming_job.get("source"))
+        if not existing_src or existing_src != incoming_src:
+            return False
+
+        existing_trust = normalize_identity_trust(existing_job.get(EXTERNAL_ID_TRUST_KEY))
+        incoming_trust = normalize_identity_trust(incoming_job.get(EXTERNAL_ID_TRUST_KEY))
+        if not (is_trusted_identity(existing_trust) and is_trusted_identity(incoming_trust)):
+            return False
+
+        def _nonempty_conflict(field: str, *, is_url: bool = False) -> bool:
+            if is_url:
+                v1 = canonicalize_url(str(existing_job.get(field) or ""))
+                v2 = canonicalize_url(str(incoming_job.get(field) or ""))
+            else:
+                v1 = normalize_identity_text(existing_job.get(field))
+                v2 = normalize_identity_text(incoming_job.get(field))
+            return bool(v1 and v2 and v1 != v2)
+
+        core_company_conflict = _nonempty_conflict("company")
+        core_title_conflict = _nonempty_conflict("title")
+        core_url_conflict = _nonempty_conflict("url", is_url=True)
+
+        # For TRUSTED_SCOPED (e.g. RSS GUID hashes), keep conflict protection if core identity disagrees.
+        if existing_trust != IdentityTrust.VERIFIED_NATIVE or incoming_trust != IdentityTrust.VERIFIED_NATIVE:
+            if core_company_conflict or core_title_conflict or core_url_conflict:
+                return False
+            return True
+
+        # Even for VERIFIED_NATIVE, protect unrelated records if company+title or url+company/title conflict.
+        if core_company_conflict and core_title_conflict:
+            return False
+        if core_url_conflict and (core_company_conflict or core_title_conflict):
+            return False
+        return True
+
+    def _is_empty_val(val: Any) -> bool:
+        if val is None:
+            return True
+        if isinstance(val, str):
+            return val.strip() == ""
+        if isinstance(val, (list, dict, tuple, set)):
+            return len(val) == 0
+        return False
+
+    def _merge_dict_fill_missing(primary_d: dict[str, Any], secondary_d: dict[str, Any]) -> dict[str, Any]:
+        merged_d = dict(secondary_d)
+        for k, v in primary_d.items():
+            if not _is_empty_val(v) or k not in merged_d:
+                merged_d[k] = v
+        return merged_d
+
+    def _merge_trusted_jobs(existing_job: dict[str, Any], incoming_job: dict[str, Any]) -> None:
+        def _richness_key(rec: dict[str, Any]) -> tuple[int, int, str]:
+            desc_text = str(rec.get("description") or "").strip()
+            is_full = 1 if str(rec.get("jd_status") or "").strip().upper() == "FULL_JD_AVAILABLE" else 0
+            return (len(desc_text), is_full, desc_text)
+
+        if _richness_key(incoming_job) > _richness_key(existing_job):
+            primary, secondary = incoming_job, existing_job
+        else:
+            primary, secondary = existing_job, incoming_job
+
+        merged = dict(primary)
+        scalar_fields = (
+            "title",
+            "company",
+            "location",
+            "employment_type",
+            "url",
+            "application_url",
+            "posted_at",
+            "experience_text",
+            "salary",
+            "canonical_key",
+            "dedup_key",
+            "ctc_bucket",
+            "salary_min_inr",
+            "salary_max_inr",
+            "salary_currency",
+            "ats_vendor",
+            "via_channel",
+            "closed_reason",
+        )
+        for field in scalar_fields:
+            if _is_empty_val(merged.get(field)) and not _is_empty_val(secondary.get(field)):
+                merged[field] = secondary[field]
+
+        # Preserve specific work_mode over generic "any"/blank.
+        p_mode = str(primary.get("work_mode") or "").strip().lower()
+        s_mode = str(secondary.get("work_mode") or "").strip().lower()
+        if (not p_mode or p_mode == "any") and s_mode and s_mode != "any":
+            merged["work_mode"] = secondary.get("work_mode")
+
+        # Preserve fuller jd_status and closed availability safety.
+        if (
+            str(primary.get("jd_status") or "").strip().upper() == "FULL_JD_AVAILABLE"
+            or str(secondary.get("jd_status") or "").strip().upper() == "FULL_JD_AVAILABLE"
+        ):
+            merged["jd_status"] = "FULL_JD_AVAILABLE"
+        elif _is_empty_val(merged.get("jd_status")) and not _is_empty_val(secondary.get("jd_status")):
+            merged["jd_status"] = secondary.get("jd_status")
+
+        if (
+            str(primary.get("availability_status") or "").strip().lower() == "closed"
+            or str(secondary.get("availability_status") or "").strip().lower() == "closed"
+        ):
+            merged["availability_status"] = "closed"
+        elif _is_empty_val(merged.get("availability_status")) and not _is_empty_val(secondary.get("availability_status")):
+            merged["availability_status"] = secondary.get("availability_status")
+
+        if primary.get("salary_disclosed") is True or secondary.get("salary_disclosed") is True:
+            merged["salary_disclosed"] = True
+        if primary.get("employer_confirmed") or secondary.get("employer_confirmed"):
+            merged["employer_confirmed"] = True
+
+        # Deterministic case-insensitive union of skills.
+        merged_skills: list[Any] = []
+        seen_skill_keys: set[str] = set()
+        for src_rec in (primary, secondary):
+            for sk in src_rec.get("skills") or []:
+                sk_key = str(sk).strip().lower()
+                if sk_key and sk_key not in seen_skill_keys:
+                    seen_skill_keys.add(sk_key)
+                    merged_skills.append(sk)
+        if merged_skills or "skills" in primary or "skills" in secondary:
+            merged["skills"] = merged_skills
+
+        # Preserve highest trust level among the two already-trusted records.
+        if (
+            normalize_identity_trust(primary.get(EXTERNAL_ID_TRUST_KEY)) == IdentityTrust.VERIFIED_NATIVE
+            or normalize_identity_trust(secondary.get(EXTERNAL_ID_TRUST_KEY)) == IdentityTrust.VERIFIED_NATIVE
+        ):
+            merged[EXTERNAL_ID_TRUST_KEY] = IdentityTrust.VERIFIED_NATIVE.value
+        else:
+            merged[EXTERNAL_ID_TRUST_KEY] = IdentityTrust.TRUSTED_SCOPED.value
+
+        # Merge raw / raw_data dicts without overwriting non-empty primary values.
+        for raw_key in ("raw", "raw_data"):
+            p_raw = primary.get(raw_key) if isinstance(primary.get(raw_key), dict) else None
+            s_raw = secondary.get(raw_key) if isinstance(secondary.get(raw_key), dict) else None
+            if p_raw is not None and s_raw is not None:
+                merged[raw_key] = _merge_dict_fill_missing(p_raw, s_raw)
+            elif p_raw is None and s_raw is not None:
+                merged[raw_key] = dict(s_raw)
+
+        # Merge all_sources / sources deterministically.
+        combined_sources: list[Any] = []
+        for src_rec in (existing_job, incoming_job):
+            for s_item in (src_rec.get("all_sources") or []):
+                if s_item and s_item not in combined_sources:
+                    combined_sources.append(s_item)
+            if src_rec.get("source") and src_rec["source"] not in combined_sources:
+                combined_sources.append(src_rec["source"])
+        merged["all_sources"] = combined_sources
+
+        # Update existing dict in place so unique_jobs and lookup indexes stay consistent.
+        existing_job.clear()
+        existing_job.update(merged)
+
+    for row_index, raw_job in enumerate(jobs, start=1):
+        job = dict(raw_job)
+        ext_id = (str(job.get("external_id")).strip() or None) if job.get("external_id") is not None else None
+        if ext_id is not None:
+            job["external_id"] = ext_id
+        raw_url = str(job.get("url") or job.get("application_url") or "")
         canon_url = canonicalize_url(raw_url)
-        
-        company = job.get("company", "")
-        title = job.get("title", "")
-        location = job.get("location", "")
-        description = job.get("description", "")
-        
+
+        company = str(job.get("company") or "")
+        title = str(job.get("title") or "")
+        location = str(job.get("location") or "")
+        description = str(job.get("description") or "")
+
         # Sanitize untrusted job description
         if description:
             clean_desc, findings = sanitize_job_description(description)
             job["description"] = clean_desc
             job["integrity_guard"] = findings
-        
-        dedup_k = job.get("dedup_key") or generate_dedup_key(company, title, location, description)
+
+        dedup_k = job.get("dedup_key") or generate_dedup_key(company, title, location, job.get("description") or "")
         canonical_k = generate_canonical_job_key(company, title, location, raw_url)
         job["dedup_key"] = dedup_k
         job["canonical_key"] = canonical_k
-
         job["all_sources"] = [job.get("source")] if job.get("source") else []
 
-        is_dup = False
-        if ext_id and ext_id in seen_ids:
-            is_dup = True
-        elif canon_url and canon_url in seen_urls:
-            is_dup = True
-        elif dedup_k in seen_keys:
-            is_dup = True
+        # 1. Same external_id inside the batch: exact dup vs trusted same-source merge vs conflicting record
+        if ext_id and ext_id in seen_by_ext_id:
+            existing = seen_by_ext_id[ext_id]
+            mismatches = find_job_content_mismatches(existing, job)
+            if not mismatches:
+                exact_duplicate_count += 1
+                _merge_source(existing, job.get("source"))
+                continue
 
-        if is_dup:
-            duplicate_count += 1
-            src = job.get("source")
-            if src:
-                for existing in unique_jobs:
-                    if (ext_id and existing.get("external_id") == ext_id) or \
-                       (canon_url and canonicalize_url(existing.get("url") or "") == canon_url) or \
-                       (existing.get("dedup_key") == dedup_k):
-                        if "all_sources" not in existing:
-                            existing["all_sources"] = [existing.get("source")] if existing.get("source") else []
-                        if src not in existing["all_sources"]:
-                            existing["all_sources"].append(src)
-                        break
+            if _can_merge_trusted_same_id(existing, job):
+                _merge_trusted_jobs(existing, job)
+                merged_url = canonicalize_url(str(existing.get("url") or existing.get("application_url") or ""))
+                if merged_url and merged_url not in seen_by_url:
+                    seen_by_url[merged_url] = existing
+                exact_duplicate_count += 1
+                continue
+
+            # Materially different record reusing an external_id: preserve separately with provisional ID
+            provisional_ext_id = build_provisional_external_id(ext_id, job)
+            if provisional_ext_id in seen_by_ext_id:
+                existing_prov = seen_by_ext_id[provisional_ext_id]
+                if not find_job_content_mismatches(existing_prov, job):
+                    exact_duplicate_count += 1
+                    _merge_source(existing_prov, job.get("source"))
+                    continue
+
+            job["external_id"] = provisional_ext_id
+            job[EXTERNAL_ID_TRUST_KEY] = IdentityTrust.UNTRUSTED.value
+            conflict_entry = {
+                "row_index": row_index,
+                "supplied_external_id": ext_id,
+                "provisional_external_id": provisional_ext_id,
+                "company": company,
+                "title": title,
+                "reason": "duplicate_external_id_content_mismatch",
+                "mismatched_fields": mismatches,
+                "batch_primary_external_id": ext_id,
+                "existing_job_id": None,
+                "saved_job_id": None,
+            }
+            job["_batch_conflict"] = conflict_entry
+            conflict_details.append(conflict_entry)
+            seen_by_ext_id[provisional_ext_id] = job
+            if canon_url and canon_url not in seen_by_url:
+                seen_by_url[canon_url] = job
+            unique_jobs.append(job)
             continue
 
+        # 2. Same canonical URL inside the batch: only collapse when title & description agree (or not strict)
+        if canon_url and canon_url in seen_by_url:
+            existing = seen_by_url[canon_url]
+            same_title = normalize_identity_text(existing.get("title")) == normalize_identity_text(title)
+            same_desc = normalize_identity_text(existing.get("description")) == normalize_identity_text(job.get("description"))
+            if strict_imports:
+                if not find_job_content_mismatches(existing, job):
+                    exact_duplicate_count += 1
+                    _merge_source(existing, job.get("source"))
+                    continue
+                ambiguous_count += 1
+            elif same_title and same_desc:
+                exact_duplicate_count += 1
+                _merge_source(existing, job.get("source"))
+                continue
+            else:
+                ambiguous_count += 1
+
+        # 3. Same company+title+location (dedup_key): never auto-merge in strict_imports mode
+        if dedup_k in seen_by_dedup_key:
+            existing = seen_by_dedup_key[dedup_k]
+            if strict_imports:
+                if not find_job_content_mismatches(existing, job):
+                    exact_duplicate_count += 1
+                    _merge_source(existing, job.get("source"))
+                    continue
+                ambiguous_count += 1
+                seen_ambiguous_keys.add(dedup_k)
+            else:
+                exact_duplicate_count += 1
+                _merge_source(existing, job.get("source"))
+                continue
+
         if ext_id:
-            seen_ids.add(ext_id)
-        if canon_url:
-            seen_urls.add(canon_url)
-        seen_keys.add(dedup_k)
+            seen_by_ext_id[ext_id] = job
+        if canon_url and canon_url not in seen_by_url:
+            seen_by_url[canon_url] = job
+        if dedup_k not in seen_by_dedup_key:
+            seen_by_dedup_key[dedup_k] = job
         unique_jobs.append(job)
 
     # Annotate cross-listings (64-bit SimHash) and multi-date ghost repost clusters
@@ -220,7 +472,24 @@ def deduplicate_jobs(jobs: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], 
             j["is_chronic_repost"] = meta.get("is_chronic_repost", False)
             j["agency_mirror_risk"] = meta.get("agency_mirror_risk", False)
 
-    return unique_jobs, duplicate_count
+    stats = {
+        "exact_duplicate_count": exact_duplicate_count,
+        "conflict_count": len(conflict_details),
+        "conflict_details": conflict_details,
+        "ambiguous_count": ambiguous_count,
+        "skipped_count": exact_duplicate_count,
+    }
+    return unique_jobs, stats
+
+
+def deduplicate_jobs(jobs: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
+    """
+    Deduplicate a list of jobs in memory while preserving conflicting records
+    that reuse the same external_id with different content.
+    Returns: (unique_jobs, duplicate_count)
+    """
+    unique_jobs, stats = deduplicate_jobs_detailed(jobs, strict_imports=False)
+    return unique_jobs, int(stats["exact_duplicate_count"])
 
 
 def _fnv1a_64(token: str) -> int:
