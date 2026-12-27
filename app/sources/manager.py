@@ -455,7 +455,7 @@ class SourceManager:
                     source_name=name,
                     status=status_label,
                     found=len(found_jobs),
-                    saved=len(found_jobs),
+                    saved=0,
                     failed=0,
                     duration_ms=duration_ms,
                     scan_run_id=effective_scan_run_id,

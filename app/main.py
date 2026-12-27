@@ -700,34 +700,54 @@ def run_browser_assisted_scan(
         cand_dict["target_country"] = target_country
 
         saved_jobs = []
+        failed_jobs = 0
         for job_data in deduped:
-            job_data = fetch_full_job_description(job_data, check_availability=True)
+            try:
+                job_data = fetch_full_job_description(job_data, check_availability=True)
 
-            job_id = upsert_job(job_data)
-            job_data["id"] = job_id
-            saved_jobs.append(job_data)
+                job_id = upsert_job(job_data)
+                job_data["id"] = job_id
+                saved_jobs.append(job_data)
 
-            if candidate:
-                result = evaluate_match(
-                    cand_dict,
-                    job_data,
-                    require_experience=bool(config.get("require_experience", True)),
-                    min_skill_match=int(config.get("min_skill_match", 1)),
-                    search_config=config,
+                if candidate:
+                    result = evaluate_match(
+                        cand_dict,
+                        job_data,
+                        require_experience=bool(config.get("require_experience", True)),
+                        min_skill_match=int(config.get("min_skill_match", 1)),
+                        search_config=config,
+                    )
+                    upsert_match(int(candidate["id"]), job_id, result)
+                    if result["eligible"]:
+                        eligible_count += 1
+                        if result["score"] >= 80.0:
+                            strong_matches += 1
+            except Exception as job_exc:
+                failed_jobs += 1
+                logger.warning(
+                    "Browser-assisted ingestion failed for source=%s external_id=%s (%s)",
+                    src_name,
+                    job_data.get("external_id"),
+                    type(job_exc).__name__,
                 )
-                upsert_match(int(candidate["id"]), job_id, result)
-                if result["eligible"]:
-                    eligible_count += 1
-                    if result["score"] >= 80.0:
-                        strong_matches += 1
 
+        run_status = (
+            "partial"
+            if (saved_jobs and failed_jobs)
+            else ("error" if (failed_jobs and not saved_jobs) else "success")
+        )
+        source_run_status = (
+            "PARTIAL"
+            if (saved_jobs and failed_jobs)
+            else ("FAILED" if (failed_jobs and not saved_jobs) else ("SUCCESS" if extracted_jobs else "NO_RESULTS"))
+        )
         duration_ms = max(0, int((time.monotonic() - started_monotonic) * 1000))
         run_id = record_source_run(
             source_name=src_name,
-            status="SUCCESS" if extracted_jobs else "NO_RESULTS",
+            status=source_run_status,
             found=len(extracted_jobs),
             saved=len(saved_jobs),
-            failed=0,
+            failed=failed_jobs,
             duration_ms=duration_ms,
             scan_run_id=scan_run_id,
             display_name=src_name.replace("_", " ").title(),
@@ -776,12 +796,13 @@ def run_browser_assisted_scan(
         )
 
         return {
-            "status": "success",
+            "status": run_status,
             "scan_run_id": scan_run_id,
             "url": payload.url,
             "extracted": len(extracted_jobs),
             "location_passed": len(location_passed),
             "saved": len(saved_jobs),
+            "failed": failed_jobs,
             "eligible": eligible_count,
             "jobs": saved_jobs,
         }
@@ -1005,7 +1026,29 @@ def run_discovery_scan(
             if enriched.get("jd_status") == "FULL_JD_AVAILABLE" and src in per_source_breakdown:
                 per_source_breakdown[src]["full_jds"] += 1
 
-        saved_ids = [upsert_job(j) for j in enriched_jobs]
+        for s_bd in per_source_breakdown.values():
+            s_bd["jobs_saved"] = 0
+            s_bd["jobs_failed"] = 0
+
+        saved_pairs: list[tuple[dict[str, Any], int]] = []
+        jobs_failed_count = 0
+        for j in enriched_jobs:
+            src = j.get("source", "unknown")
+            try:
+                j_id = upsert_job(j)
+                saved_pairs.append((j, j_id))
+                if src in per_source_breakdown:
+                    per_source_breakdown[src]["jobs_saved"] += 1
+            except Exception as job_exc:
+                jobs_failed_count += 1
+                if src in per_source_breakdown:
+                    per_source_breakdown[src]["jobs_failed"] += 1
+                logger.warning(
+                    "Scan job upsert failed for source=%s external_id=%s (%s)",
+                    src,
+                    j.get("external_id"),
+                    type(job_exc).__name__,
+                )
 
         # 4. Auto-match if candidate exists (with strict CTC filter)
         min_sal = config.get("min_salary")
@@ -1030,45 +1073,56 @@ def run_discovery_scan(
             cand_dict["strict_ctc_filter"] = strict_ctc
             req_exp = bool(config.get("require_experience", True))
             min_skills = int(config.get("min_skill_match", 1))
-            for j_dict, j_id in zip(enriched_jobs, saved_ids):
-                result = evaluate_match(
-                    cand_dict,
-                    j_dict,
-                    require_experience=req_exp,
-                    min_skill_match=min_skills,
-                    min_salary=min_salary_val,
-                    strict_ctc=strict_ctc,
-                    search_config=config,
-                )
-                upsert_match(int(candidate["id"]), j_id, result)
+            for j_dict, j_id in saved_pairs:
                 src = j_dict.get("source", "unknown")
-                if result["eligible"]:
-                    eligible_count += 1
-                    if src in per_source_breakdown:
-                        per_source_breakdown[src]["eligible"] += 1
-                    if result["score"] >= 80.0:
-                        strong_matches += 1
-                else:
-                    if result.get("decision") == "insufficient_jd":
-                        insufficient_jd_count += 1
+                try:
+                    result = evaluate_match(
+                        cand_dict,
+                        j_dict,
+                        require_experience=req_exp,
+                        min_skill_match=min_skills,
+                        min_salary=min_salary_val,
+                        strict_ctc=strict_ctc,
+                        search_config=config,
+                    )
+                    upsert_match(int(candidate["id"]), j_id, result)
+                    if result["eligible"]:
+                        eligible_count += 1
                         if src in per_source_breakdown:
-                            per_source_breakdown[src]["insufficient_jd"] += 1
+                            per_source_breakdown[src]["eligible"] += 1
+                        if result["score"] >= 80.0:
+                            strong_matches += 1
                     else:
-                        reasons = " ".join(result.get("reasons", []))
-                        if "Availability Gate Failed" in reasons:
-                            closed_rejected_count += 1
-                        elif "CTC Gate Failed" in reasons:
-                            ctc_rejected_count += 1
+                        if result.get("decision") == "insufficient_jd":
+                            insufficient_jd_count += 1
                             if src in per_source_breakdown:
-                                per_source_breakdown[src]["ctc_rejected"] += 1
-                        elif "Skill Gate Failed" in reasons:
-                            skill_rejected_count += 1
-                            if src in per_source_breakdown:
-                                per_source_breakdown[src]["skill_rejected"] += 1
-                        elif "Experience Gate Failed" in reasons or "below the required minimum" in reasons:
-                            experience_rejected_count += 1
-                            if src in per_source_breakdown:
-                                per_source_breakdown[src]["experience_rejected"] += 1
+                                per_source_breakdown[src]["insufficient_jd"] += 1
+                        else:
+                            reasons = " ".join(result.get("reasons", []))
+                            if "Availability Gate Failed" in reasons:
+                                closed_rejected_count += 1
+                            elif "CTC Gate Failed" in reasons:
+                                ctc_rejected_count += 1
+                                if src in per_source_breakdown:
+                                    per_source_breakdown[src]["ctc_rejected"] += 1
+                            elif "Skill Gate Failed" in reasons:
+                                skill_rejected_count += 1
+                                if src in per_source_breakdown:
+                                    per_source_breakdown[src]["skill_rejected"] += 1
+                            elif "Experience Gate Failed" in reasons or "below the required minimum" in reasons:
+                                experience_rejected_count += 1
+                                if src in per_source_breakdown:
+                                    per_source_breakdown[src]["experience_rejected"] += 1
+                except Exception as match_exc:
+                    jobs_failed_count += 1
+                    if src in per_source_breakdown:
+                        per_source_breakdown[src]["jobs_failed"] += 1
+                    logger.warning(
+                        "Scan job match failed for source=%s external_id=%s (%s)",
+                        src,
+                        j_dict.get("external_id"),
+                        type(match_exc).__name__,
+                    )
         elif min_salary_val:
             from .salary_estimator import evaluate_ctc_gate
             for j_dict in enriched_jobs:
@@ -1156,8 +1210,13 @@ def run_discovery_scan(
         total_eligible_count,
     )
 
+    scan_status = (
+        "partial"
+        if (saved_pairs and jobs_failed_count)
+        else ("error" if (jobs_failed_count and not saved_pairs) else "success")
+    )
     return {
-        "status": "success",
+        "status": scan_status,
         "scan_run_id": scan_run_id,
         "raw_fetched": raw_fetched_count,
         "location_rejected": location_rejected_count,
@@ -1165,6 +1224,8 @@ def run_discovery_scan(
         "ctc_rejected": ctc_rejected_count,
         "discovered": len(location_passed_jobs),
         "deduplicated": len(enriched_jobs),
+        "saved": len(saved_pairs),
+        "failed": jobs_failed_count,
         "duplicates_skipped": dup_count,
         "insufficient_jd": insufficient_jd_count,
         "skill_rejected": skill_rejected_count,
@@ -1606,11 +1667,26 @@ def quick_import_alert_content(
     kept, dropped, breakdown = score_and_filter_jobs(raw_jobs, scfg)
     merged, dupes_merged = deduplicate_across_portals(kept)
     saved_ids: list[int] = []
+    failed_count = 0
     if payload.persist:
         for cj in merged:
-            saved_ids.append(upsert_job(to_legacy_job_dict(cj)))
+            try:
+                saved_ids.append(upsert_job(to_legacy_job_dict(cj)))
+            except Exception as job_exc:
+                failed_count += 1
+                logger.warning(
+                    "Alert ingestion failed for source=%s external_id=%s (%s)",
+                    cj.source_id,
+                    cj.external_job_id,
+                    type(job_exc).__name__,
+                )
+    alert_status = (
+        "partial"
+        if (saved_ids and failed_count)
+        else ("error" if (failed_count and not saved_ids) else "ok")
+    )
     return {
-        "status": "ok",
+        "status": alert_status,
         "portal_id": payload.portal_id,
         "raw_found": len(raw_jobs),
         "kept_count": len(merged),
@@ -1620,6 +1696,7 @@ def quick_import_alert_content(
         "dropped_count": breakdown["dropped_count"],
         "dropped_reasons": breakdown["dropped_reasons"],
         "saved_ids": saved_ids,
+        "failed_count": failed_count,
         "sample_jobs": [j.to_dict() for j in merged[:3]],
     }
 
@@ -1684,11 +1761,22 @@ def _persist_import_batch(
     imported_count = 0
     exact_duplicate_count = int(dedup_stats.get("exact_duplicate_count") or 0)
     updated_count = 0
+    failed_count = 0
 
     for job in jobs:
         batch_conflict = job.pop("_batch_conflict", None)
         submitted_ext_id = str(job.get("external_id") or "").strip()
-        res = upsert_job_detailed(job)
+        try:
+            res = upsert_job_detailed(job)
+        except Exception as job_exc:
+            failed_count += 1
+            logger.warning(
+                "Import batch upsert failed for source=%s external_id=%s (%s)",
+                job.get("source"),
+                submitted_ext_id or None,
+                type(job_exc).__name__,
+            )
+            continue
         saved_id = int(res["job_id"])
         saved_ids.append(saved_id)
         ext_id = res.get("external_id")
@@ -1715,11 +1803,18 @@ def _persist_import_batch(
         elif res["action"] == "updated":
             updated_count += 1
 
+    batch_status = (
+        "partial"
+        if (saved_ids and failed_count)
+        else ("error" if (failed_count and not saved_ids) else "ok")
+    )
     return {
+        "status": batch_status,
         "saved_ids": saved_ids,
         "imported_count": imported_count,
         "exact_duplicate_count": exact_duplicate_count,
         "updated_count": updated_count,
+        "failed_count": failed_count,
         "conflict_count": len(conflict_details),
         "skipped_count": exact_duplicate_count,
         "conflict_details": conflict_details,

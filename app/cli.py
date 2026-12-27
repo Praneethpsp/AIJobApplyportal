@@ -39,6 +39,7 @@ from .analytics import calculate_funnel_analytics
 from .tracker import validate_status
 
 logging.basicConfig(level=logging.WARNING, format="%(levelname)s: %(message)s")
+logger = logging.getLogger(__name__)
 
 
 def _format_table(headers: list[str], rows: list[list[str]], min_widths: list[int] | None = None) -> str:
@@ -182,7 +183,29 @@ def run_scan_command(args: argparse.Namespace) -> None:
             if enriched.get("jd_status") == "FULL_JD_AVAILABLE" and src in per_source_breakdown:
                 per_source_breakdown[src]["full_jds"] += 1
 
-        saved_ids = [upsert_job(j) for j in enriched_jobs]
+        for s_bd in per_source_breakdown.values():
+            s_bd["jobs_saved"] = 0
+            s_bd["jobs_failed"] = 0
+
+        saved_pairs: list[tuple[dict[str, Any], int]] = []
+        jobs_failed_count = 0
+        for j in enriched_jobs:
+            src = j.get("source", "unknown")
+            try:
+                j_id = upsert_job(j)
+                saved_pairs.append((j, j_id))
+                if src in per_source_breakdown:
+                    per_source_breakdown[src]["jobs_saved"] += 1
+            except Exception as job_exc:
+                jobs_failed_count += 1
+                if src in per_source_breakdown:
+                    per_source_breakdown[src]["jobs_failed"] += 1
+                logger.warning(
+                    "CLI job upsert failed for source=%s external_id=%s (%s)",
+                    src,
+                    j.get("external_id"),
+                    type(job_exc).__name__,
+                )
 
         # 4. Auto-match if candidate exists
         if candidate:
@@ -192,47 +215,58 @@ def run_scan_command(args: argparse.Namespace) -> None:
             req_exp = bool(config.get("require_experience", True))
             min_skills = int(config.get("min_skill_match", 1))
 
-            for j_dict, j_id in zip(enriched_jobs, saved_ids):
-                result = evaluate_match(
-                    cand_dict,
-                    j_dict,
-                    require_experience=req_exp,
-                    min_skill_match=min_skills,
-                    search_config=config,
-                )
-                upsert_match(int(candidate["id"]), j_id, result)
+            for j_dict, j_id in saved_pairs:
                 src = j_dict.get("source", "unknown")
-                if result["eligible"]:
-                    eligible_count += 1
-                    if src in per_source_breakdown:
-                        per_source_breakdown[src]["eligible"] += 1
-                    if result["score"] >= 80.0:
-                        strong_matches += 1
-                        add_notification(
-                            title=f"Strong Match Found: {j_dict.get('title')} at {j_dict.get('company')}",
-                            message=f"Match score: {result['score']:.1f}% ({j_dict.get('location')}).",
-                            category="strong_match",
-                            job_id=j_id,
-                        )
-                else:
-                    if result.get("decision") == "insufficient_jd":
-                        insufficient_jd_count += 1
+                try:
+                    result = evaluate_match(
+                        cand_dict,
+                        j_dict,
+                        require_experience=req_exp,
+                        min_skill_match=min_skills,
+                        search_config=config,
+                    )
+                    upsert_match(int(candidate["id"]), j_id, result)
+                    if result["eligible"]:
+                        eligible_count += 1
                         if src in per_source_breakdown:
-                            per_source_breakdown[src]["insufficient_jd"] += 1
+                            per_source_breakdown[src]["eligible"] += 1
+                        if result["score"] >= 80.0:
+                            strong_matches += 1
+                            add_notification(
+                                title=f"Strong Match Found: {j_dict.get('title')} at {j_dict.get('company')}",
+                                message=f"Match score: {result['score']:.1f}% ({j_dict.get('location')}).",
+                                category="strong_match",
+                                job_id=j_id,
+                            )
                     else:
-                        reasons = " ".join(result.get("reasons", []))
-                        if "CTC Gate Failed" in reasons:
-                            ctc_rejected_count += 1
+                        if result.get("decision") == "insufficient_jd":
+                            insufficient_jd_count += 1
                             if src in per_source_breakdown:
-                                per_source_breakdown[src]["ctc_rejected"] += 1
-                        elif "Skill Gate Failed" in reasons:
-                            skill_rejected_count += 1
-                            if src in per_source_breakdown:
-                                per_source_breakdown[src]["skill_rejected"] += 1
-                        elif "Experience Gate Failed" in reasons or "below the required minimum" in reasons:
-                            experience_rejected_count += 1
-                            if src in per_source_breakdown:
-                                per_source_breakdown[src]["experience_rejected"] += 1
+                                per_source_breakdown[src]["insufficient_jd"] += 1
+                        else:
+                            reasons = " ".join(result.get("reasons", []))
+                            if "CTC Gate Failed" in reasons:
+                                ctc_rejected_count += 1
+                                if src in per_source_breakdown:
+                                    per_source_breakdown[src]["ctc_rejected"] += 1
+                            elif "Skill Gate Failed" in reasons:
+                                skill_rejected_count += 1
+                                if src in per_source_breakdown:
+                                    per_source_breakdown[src]["skill_rejected"] += 1
+                            elif "Experience Gate Failed" in reasons or "below the required minimum" in reasons:
+                                experience_rejected_count += 1
+                                if src in per_source_breakdown:
+                                    per_source_breakdown[src]["experience_rejected"] += 1
+                except Exception as match_exc:
+                    jobs_failed_count += 1
+                    if src in per_source_breakdown:
+                        per_source_breakdown[src]["jobs_failed"] += 1
+                    logger.warning(
+                        "CLI job match failed for source=%s external_id=%s (%s)",
+                        src,
+                        j_dict.get("external_id"),
+                        type(match_exc).__name__,
+                    )
 
         finalize_and_log_scan(
             scan_run_id,
@@ -279,14 +313,22 @@ def run_scan_command(args: argparse.Namespace) -> None:
         raise
 
     log_path = get_scan_log_path()
+    run_status = (
+        "partial"
+        if (saved_pairs and jobs_failed_count)
+        else ("error" if (jobs_failed_count and not saved_pairs) else "success")
+    )
     if getattr(args, "json", False):
         summary_payload = {
+            "status": run_status,
             "scan_run_id": scan_run_id,
             "log_file": str(log_path) if log_path else None,
             "raw_fetched": raw_fetched_count,
             "location_rejected": location_rejected_count,
             "discovered": len(location_passed_jobs),
             "deduplicated": len(enriched_jobs),
+            "saved": len(saved_pairs),
+            "failed": jobs_failed_count,
             "duplicates_skipped": dup_count,
             "eligible": eligible_count,
             "strong_matches": strong_matches,

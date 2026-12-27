@@ -229,20 +229,27 @@ def parse_naukri_job_details(payload: Any, *, source_name: str = "naukri") -> li
         if not title:
             continue
         company = _strip_html(item.get("companyName"))
+        exp_text, sal_raw, loc_text = _extract_placeholders(item)
+        salary_clean = _normalize_naukri_salary(sal_raw)
+        jd_url_raw = str(item.get("jdURL") or "").strip()
+        resolved_jd_url = f"{_BASE_ORIGIN}{jd_url_raw}" if jd_url_raw.startswith("/") else jd_url_raw
+        job_url = resolved_jd_url or (f"{_BASE_ORIGIN}/job-listings-{job_id}" if job_id else "")
         if job_id:
             ext_id = f"naukri-{job_id}"
             id_trust = IdentityTrust.VERIFIED_NATIVE.value
         else:
-            fallback_hash = hashlib.sha256(f"{title}|{company}".lower().encode("utf-8")).hexdigest()[:16]
+            from ..deduplication import canonicalize_url
+            from ..location import normalize_location
+
+            canon_url = canonicalize_url(job_url) if job_url else ""
+            norm_loc = normalize_location(loc_text) if loc_text else ""
+            fallback_basis = f"{title}|{company}|{norm_loc}|{canon_url}".lower()
+            fallback_hash = hashlib.sha256(fallback_basis.encode("utf-8")).hexdigest()[:16]
             ext_id = f"naukri-sha256-{fallback_hash}"
             id_trust = IdentityTrust.UNTRUSTED.value
         if ext_id in seen:
             continue
         seen.add(ext_id)
-        exp_text, sal_raw, loc_text = _extract_placeholders(item)
-        salary_clean = _normalize_naukri_salary(sal_raw)
-        jd_url_raw = str(item.get("jdURL") or "").strip()
-        job_url = f"{_BASE_ORIGIN}{jd_url_raw}" if jd_url_raw.startswith("/") else (jd_url_raw or f"{_BASE_ORIGIN}/job-listings-{job_id}")
         snippet = _strip_html(item.get("jobDescription"))
         skills_raw = str(item.get("tagsAndSkills") or "")
         skill_tokens = [s.strip().lower() for s in skills_raw.split(",") if s.strip()]

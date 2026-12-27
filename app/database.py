@@ -1384,6 +1384,16 @@ def _is_empty_metadata_val(val: Any) -> bool:
     return False
 
 
+def _merge_nested_dicts(stored: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(stored)
+    for k, v in incoming.items():
+        if isinstance(v, dict) and isinstance(merged.get(k), dict):
+            merged[k] = _merge_nested_dicts(merged[k], v)
+        elif not _is_empty_metadata_val(v) or k not in merged:
+            merged[k] = v
+    return merged
+
+
 def _merge_job_raw_json(stored_raw_json: Any, incoming_raw: dict[str, Any]) -> dict[str, Any]:
     stored_raw: dict[str, Any] = {}
     if isinstance(stored_raw_json, str) and stored_raw_json.strip():
@@ -1396,11 +1406,7 @@ def _merge_job_raw_json(stored_raw_json: Any, incoming_raw: dict[str, Any]) -> d
     elif isinstance(stored_raw_json, dict):
         stored_raw = dict(stored_raw_json)
 
-    merged = dict(stored_raw)
-    for k, v in incoming_raw.items():
-        if not _is_empty_metadata_val(v) or k not in merged:
-            merged[k] = v
-    return merged
+    return _merge_nested_dicts(stored_raw, incoming_raw)
 
 
 def _merge_job_sources(*source_lists: Any) -> list[Any]:
@@ -1549,9 +1555,19 @@ def upsert_job_detailed(job: dict[str, Any]) -> dict[str, Any]:
                 (external_id,),
             ).fetchone()
             if existing_row is not None:
-                if not id_context_trusted:
+                stored_source_norm = _coerce_job_str(existing_row["source"]).strip().lower()
+                incoming_source_norm = raw_source.lower()
+                cross_source_trusted_conflict = bool(
+                    id_context_trusted
+                    and stored_source_norm
+                    and incoming_source_norm
+                    and stored_source_norm != incoming_source_norm
+                )
+                if not id_context_trusted or cross_source_trusted_conflict:
                     mismatched_fields = find_job_content_mismatches(existing_row, job)
-                    if not mismatched_fields or matches_untrusted_core_identity_and_url(existing_row, job):
+                    if not id_context_trusted and (
+                        not mismatched_fields or matches_untrusted_core_identity_and_url(existing_row, job)
+                    ):
                         return {
                             "job_id": int(existing_row["id"]),
                             "external_id": external_id,
@@ -1559,6 +1575,11 @@ def upsert_job_detailed(job: dict[str, Any]) -> dict[str, Any]:
                             "identity_trust": trust.value,
                             "conflict": None,
                         }
+                    conflict_reason = (
+                        "trusted_external_id_source_conflict"
+                        if cross_source_trusted_conflict
+                        else "untrusted_external_id_conflict"
+                    )
                     provisional_ext_id = build_provisional_external_id(external_id, job)
                     conflict_info = {
                         "supplied_external_id": external_id,
@@ -1567,15 +1588,16 @@ def upsert_job_detailed(job: dict[str, Any]) -> dict[str, Any]:
                         "existing_job_id": int(existing_row["id"]),
                         "company": company_val,
                         "title": title_raw or "Untitled role",
-                        "reason": "untrusted_external_id_conflict",
+                        "reason": conflict_reason,
                         "source": insert_source,
                         "mismatched_fields": mismatched_fields,
                     }
                     logger.warning(
-                        "Import identity conflict for external_id=%r (trust=%s, existing job_id=%s, mismatched=%s); "
+                        "Import identity conflict for external_id=%r (trust=%s, reason=%s, existing job_id=%s, mismatched=%s); "
                         "saving incoming record under provisional external_id=%r",
                         external_id,
                         trust.value,
+                        conflict_reason,
                         existing_row["id"],
                         mismatched_fields,
                         provisional_ext_id,
@@ -1779,16 +1801,25 @@ def upsert_job_detailed(job: dict[str, Any]) -> dict[str, Any]:
                         "conflict": None,
                     }
 
-        # F-09: Secondary lookup for untrusted imports whose ID format differs from a scanned row
-        # (e.g. naukri:123 or naukri:naukri-123 vs naukri-123). Match only on same source +
-        # non-empty canonical URL + core identity fields, and never mutate the scanned row.
+        # F-09 / F-16: Secondary lookup for untrusted imports whose ID format differs from a scanned row
+        # (e.g. naukri:123 or naukri:naukri-123 vs naukri-123). Use index-friendly source IN (...) filter
+        # (hits idx_jobs_source) with deterministic ORDER BY id ASC, and never mutate the scanned row.
         if not id_context_trusted and existing_row is None:
             incoming_canon_url = canonicalize_url(url_val or application_url_val)
             if incoming_canon_url and raw_source:
+                source_variants = list(dict.fromkeys([
+                    raw_source,
+                    raw_source.lower(),
+                    raw_source.upper(),
+                    raw_source.title(),
+                    raw_source.capitalize(),
+                ]))
+                placeholders = ",".join("?" for _ in source_variants)
                 url_candidates = conn.execute(
-                    "SELECT id, external_id, source, company, title, location, url, application_url "
-                    "FROM jobs WHERE LOWER(TRIM(source)) = LOWER(TRIM(?)) AND (url != '' OR application_url != '')",
-                    (raw_source,),
+                    f"SELECT id, external_id, source, company, title, location, url, application_url "
+                    f"FROM jobs WHERE source IN ({placeholders}) AND (url != '' OR application_url != '') "
+                    f"ORDER BY id ASC",
+                    tuple(source_variants),
                 ).fetchall()
                 for cand_row in url_candidates:
                     if matches_untrusted_core_identity_and_url(cand_row, job):
@@ -2435,6 +2466,7 @@ def update_source_run_metrics(
     run_id: int,
     *,
     jobs_saved: int | None = None,
+    jobs_failed: int | None = None,
     raw_found: int | None = None,
     location_rejected: int = 0,
     duplicates_skipped: int = 0,
@@ -2450,6 +2482,7 @@ def update_source_run_metrics(
             """
             UPDATE source_runs SET
                 jobs_saved=COALESCE(?, jobs_saved),
+                jobs_failed=COALESCE(?, jobs_failed),
                 raw_found=COALESCE(?, raw_found),
                 location_rejected=?,
                 duplicates_skipped=?,
@@ -2463,6 +2496,7 @@ def update_source_run_metrics(
             """,
             (
                 jobs_saved,
+                jobs_failed,
                 raw_found,
                 int(location_rejected),
                 int(duplicates_skipped),

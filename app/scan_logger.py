@@ -329,7 +329,11 @@ def build_source_rows_from_metrics(
         bd = breakdown.get(s_name, {})
         loc_rej = int(bd.get("location_rejected") or 0)
         dups = int(bd.get("duplicates_skipped") or 0)
-        saved = max(0, raw_found - loc_rej - dups) if bd else int(s_info.get("found") or raw_found)
+        if "jobs_saved" in bd and bd["jobs_saved"] is not None:
+            saved = max(0, int(bd["jobs_saved"]))
+        else:
+            saved = max(0, raw_found - loc_rej - dups) if bd else int(s_info.get("found") or raw_found)
+        jobs_failed = int(bd["jobs_failed"]) if ("jobs_failed" in bd and bd["jobs_failed"] is not None) else None
         err_msg = s_info.get("error") or (s_info.get("message") if outcome in {"blocked", "failed"} else None)
         url = s_info.get("url") or bd.get("url") or extract_url_from_message(err_msg)
 
@@ -343,6 +347,7 @@ def build_source_rows_from_metrics(
             "jobs_found": raw_found,
             "raw_found": raw_found,
             "jobs_saved": saved,
+            "jobs_failed": jobs_failed,
             "location_rejected": loc_rej,
             "duplicates_skipped": dups,
             "ctc_rejected": int(bd.get("ctc_rejected") or 0),
@@ -394,6 +399,7 @@ def finalize_and_log_scan(
                 update_source_run_metrics(
                     int(run_id),
                     jobs_saved=row["jobs_saved"],
+                    jobs_failed=row.get("jobs_failed"),
                     raw_found=row["raw_found"],
                     location_rejected=row["location_rejected"],
                     duplicates_skipped=row["duplicates_skipped"],

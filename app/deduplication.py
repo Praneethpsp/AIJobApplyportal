@@ -101,6 +101,7 @@ def canonicalize_url(url: str) -> str:
     Normalize URL by strictly stripping tracking query parameters (utm_*, fbclid, gclid,
     ref, trackingId, source, spm, trk) and trailing slashes while preserving route-like
     fragments (#/..., #!...) and distinct non-tracking identifiers (e.g. refId, trackId, spm_id).
+    Strips refId only on linkedin.com / *.linkedin.com hosts (F-21).
     """
     if not url:
         return ""
@@ -108,11 +109,15 @@ def canonicalize_url(url: str) -> str:
         parsed = urlparse(url.strip())
         scheme = parsed.scheme.lower()
         netloc = parsed.netloc.lower()
+        host = (parsed.hostname or "").lower()
+        is_linkedin_host = host == "linkedin.com" or host.endswith(".linkedin.com")
         clean_path = parsed.path.rstrip("/")
         kept_params = [
             (k, v)
             for k, v in parse_qsl(parsed.query, keep_blank_values=True)
-            if not k.lower().startswith("utm_") and k.lower() not in _TRACKING_QUERY_PARAMS
+            if not k.lower().startswith("utm_")
+            and k.lower() not in _TRACKING_QUERY_PARAMS
+            and not (is_linkedin_host and k.lower() == "refid")
         ]
         kept_params.sort(key=lambda kv: (kv[0].lower(), kv[0], kv[1]))
         clean_query = urlencode(kept_params)
@@ -386,6 +391,48 @@ def deduplicate_jobs_detailed(
                 merged_d[k] = v
         return merged_d
 
+    def _merge_trusted_over_untrusted(
+        target_job: dict[str, Any],
+        trusted_rec: dict[str, Any],
+        untrusted_rec: dict[str, Any],
+    ) -> None:
+        merged = dict(trusted_rec)
+
+        combined_sources_set: dict[str, Any] = {}
+        for src_rec in (trusted_rec, untrusted_rec):
+            for s_item in (src_rec.get("all_sources") or []):
+                if s_item:
+                    combined_sources_set.setdefault(str(s_item).lower(), s_item)
+            if src_rec.get("source"):
+                combined_sources_set.setdefault(str(src_rec["source"]).lower(), src_rec["source"])
+        merged["all_sources"] = [combined_sources_set[k] for k in sorted(combined_sources_set)]
+
+        if "sources" in trusted_rec or "sources" in untrusted_rec:
+            merged_src_entries: list[Any] = []
+            seen_src_entries: set[str] = set()
+            for src_rec in (trusted_rec, untrusted_rec):
+                for entry in (src_rec.get("sources") or []):
+                    if isinstance(entry, dict):
+                        key = "dict:" + json.dumps(entry, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
+                    elif isinstance(entry, str) and entry.strip():
+                        key = "str:" + entry.strip().lower()
+                    else:
+                        continue
+                    if key not in seen_src_entries:
+                        seen_src_entries.add(key)
+                        merged_src_entries.append(entry)
+            merged["sources"] = merged_src_entries
+
+        target_job.clear()
+        target_job.update(merged)
+        _absorb_trusted_id(target_job, trusted_rec)
+        merged_ext_id = str(target_job.get("external_id") or "").strip()
+        if merged_ext_id:
+            seen_by_ext_id[merged_ext_id] = target_job
+        merged_url = canonicalize_url(str(target_job.get("url") or target_job.get("application_url") or ""))
+        if merged_url:
+            _register_url(merged_url, target_job)
+
     def _merge_trusted_jobs(
         existing_job: dict[str, Any],
         incoming_job: dict[str, Any],
@@ -420,42 +467,7 @@ def deduplicate_jobs_detailed(
         if not same_trusted_id and ex_trusted != in_trusted:
             trusted_rec = existing_job if ex_trusted else incoming_job
             untrusted_rec = incoming_job if ex_trusted else existing_job
-            merged = dict(trusted_rec)
-
-            combined_sources_set: dict[str, Any] = {}
-            for src_rec in (trusted_rec, untrusted_rec):
-                for s_item in (src_rec.get("all_sources") or []):
-                    if s_item:
-                        combined_sources_set.setdefault(str(s_item).lower(), s_item)
-                if src_rec.get("source"):
-                    combined_sources_set.setdefault(str(src_rec["source"]).lower(), src_rec["source"])
-            merged["all_sources"] = [combined_sources_set[k] for k in sorted(combined_sources_set)]
-
-            if "sources" in trusted_rec or "sources" in untrusted_rec:
-                merged_src_entries: list[Any] = []
-                seen_src_entries: set[str] = set()
-                for src_rec in (trusted_rec, untrusted_rec):
-                    for entry in (src_rec.get("sources") or []):
-                        if isinstance(entry, dict):
-                            key = "dict:" + json.dumps(entry, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
-                        elif isinstance(entry, str) and entry.strip():
-                            key = "str:" + entry.strip().lower()
-                        else:
-                            continue
-                        if key not in seen_src_entries:
-                            seen_src_entries.add(key)
-                            merged_src_entries.append(entry)
-                merged["sources"] = merged_src_entries
-
-            existing_job.clear()
-            existing_job.update(merged)
-            _absorb_trusted_id(existing_job, trusted_rec)
-            merged_ext_id = str(existing_job.get("external_id") or "").strip()
-            if merged_ext_id:
-                seen_by_ext_id[merged_ext_id] = existing_job
-            merged_url = canonicalize_url(str(existing_job.get("url") or existing_job.get("application_url") or ""))
-            if merged_url:
-                _register_url(merged_url, existing_job)
+            _merge_trusted_over_untrusted(existing_job, trusted_rec, untrusted_rec)
             return
 
         if same_trusted_id:
@@ -545,51 +557,6 @@ def deduplicate_jobs_detailed(
         # Preserve highest trust level among merged records.
         p_trust = normalize_identity_trust(primary.get(EXTERNAL_ID_TRUST_KEY))
         s_trust = normalize_identity_trust(secondary.get(EXTERNAL_ID_TRUST_KEY))
-        # F-14: When trust levels are mismatched (one trusted, one untrusted), never let the
-        # untrusted duplicate alter the trusted record's content, identity, URL, metadata,
-        # raw_data, or availability_status—merge ONLY provenance (all_sources / sources).
-        ex_trusted = is_trusted_identity(existing_job.get(EXTERNAL_ID_TRUST_KEY))
-        in_trusted = is_trusted_identity(incoming_job.get(EXTERNAL_ID_TRUST_KEY))
-        if not same_trusted_id and ex_trusted != in_trusted:
-            trusted_rec = existing_job if ex_trusted else incoming_job
-            untrusted_rec = incoming_job if ex_trusted else existing_job
-            merged = dict(trusted_rec)
-
-            combined_sources_set: dict[str, Any] = {}
-            for src_rec in (trusted_rec, untrusted_rec):
-                for s_item in (src_rec.get("all_sources") or []):
-                    if s_item:
-                        combined_sources_set.setdefault(str(s_item).lower(), s_item)
-                if src_rec.get("source"):
-                    combined_sources_set.setdefault(str(src_rec["source"]).lower(), src_rec["source"])
-            merged["all_sources"] = [combined_sources_set[k] for k in sorted(combined_sources_set)]
-
-            if "sources" in trusted_rec or "sources" in untrusted_rec:
-                merged_src_entries: list[Any] = []
-                seen_src_entries: set[str] = set()
-                for src_rec in (trusted_rec, untrusted_rec):
-                    for entry in (src_rec.get("sources") or []):
-                        if isinstance(entry, dict):
-                            key = "dict:" + json.dumps(entry, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
-                        elif isinstance(entry, str) and entry.strip():
-                            key = "str:" + entry.strip().lower()
-                        else:
-                            continue
-                        if key not in seen_src_entries:
-                            seen_src_entries.add(key)
-                            merged_src_entries.append(entry)
-                merged["sources"] = merged_src_entries
-
-            existing_job.clear()
-            existing_job.update(merged)
-            _absorb_trusted_id(existing_job, trusted_rec)
-            merged_ext_id = str(existing_job.get("external_id") or "").strip()
-            if merged_ext_id:
-                seen_by_ext_id[merged_ext_id] = existing_job
-            merged_url = canonicalize_url(str(existing_job.get("url") or existing_job.get("application_url") or ""))
-            if merged_url:
-                _register_url(merged_url, existing_job)
-            return
 
         if same_trusted_id:
             if p_trust == IdentityTrust.VERIFIED_NATIVE or s_trust == IdentityTrust.VERIFIED_NATIVE:
@@ -654,13 +621,24 @@ def deduplicate_jobs_detailed(
         job["canonical_key"] = canonical_k
         job["all_sources"] = [job.get("source")] if job.get("source") else []
 
-        # 1. Same external_id inside the batch: exact dup vs trusted same-source merge vs conflicting record
+        # 1. Same external_id inside the batch: exact dup vs trusted precedence (F-18) vs trusted same-source merge vs conflict
         if ext_id and ext_id in seen_by_ext_id:
             existing = seen_by_ext_id[ext_id]
+            ex_trusted = is_trusted_identity(existing.get(EXTERNAL_ID_TRUST_KEY))
+            in_trusted = is_trusted_identity(job.get(EXTERNAL_ID_TRUST_KEY))
             mismatches = find_job_content_mismatches(existing, job)
             if not mismatches:
                 exact_duplicate_count += 1
-                _merge_source(existing, job.get("source"))
+                if not ex_trusted and in_trusted:
+                    _merge_trusted_over_untrusted(existing, job, existing)
+                else:
+                    _merge_source(existing, job.get("source"))
+                continue
+
+            # F-18: Untrusted arrived first and trusted arrived second with same external_id -> trusted wins.
+            if not ex_trusted and in_trusted:
+                _merge_trusted_over_untrusted(existing, job, existing)
+                exact_duplicate_count += 1
                 continue
 
             if _can_merge_trusted_same_id(existing, job):

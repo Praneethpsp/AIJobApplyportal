@@ -295,68 +295,88 @@ class BackgroundScheduler:
                 for n in get_notifications(unread_only=False, limit=500, candidate_id=cand_id)
                 if n.get("type") == "match" and n.get("job_id") is not None
             }
+            jobs_saved_count = 0
+            jobs_failed_count = 0
+            for s_bd in per_source_breakdown.values():
+                s_bd["jobs_saved"] = 0
+                s_bd["jobs_failed"] = 0
+
             for job_data in deduped_jobs:
-                # Full JD & live availability check
-                job_data = fetch_full_job_description(job_data, check_availability=True)
-
-                job_id = upsert_job(job_data)
-
-                prev_match = get_match_state(cand_id, job_id)
-                if prev_match and (prev_match.get("decision") == "not_relevant" or prev_match.get("is_deleted") == 1):
-                    continue
-
-                # Strict Match evaluation
-                result = evaluate_match(
-                    cand_dict,
-                    job_data,
-                    require_experience=bool(config.get("require_experience", True)),
-                    min_skill_match=int(config.get("min_skill_match", 1)),
-                    min_salary=min_salary_val,
-                    strict_ctc=strict_ctc,
-                    search_config=config,
-                )
-                upsert_match(cand_id, job_id, result)
                 src = job_data.get("source", "unknown")
+                try:
+                    # Full JD & live availability check
+                    job_data = fetch_full_job_description(job_data, check_availability=True)
 
-                if result["eligible"]:
-                    new_eligible_count += 1
+                    job_id = upsert_job(job_data)
+                    jobs_saved_count += 1
                     if src in per_source_breakdown:
-                        per_source_breakdown[src]["eligible"] += 1
-                    already_strong = bool(
-                        prev_match
-                        and prev_match.get("eligible") == 1
-                        and float(prev_match.get("score") or 0.0) >= 80.0
+                        per_source_breakdown[src]["jobs_saved"] += 1
+
+                    prev_match = get_match_state(cand_id, job_id)
+                    if prev_match and (prev_match.get("decision") == "not_relevant" or prev_match.get("is_deleted") == 1):
+                        continue
+
+                    # Strict Match evaluation
+                    result = evaluate_match(
+                        cand_dict,
+                        job_data,
+                        require_experience=bool(config.get("require_experience", True)),
+                        min_skill_match=int(config.get("min_skill_match", 1)),
+                        min_salary=min_salary_val,
+                        strict_ctc=strict_ctc,
+                        search_config=config,
                     )
-                    if result["score"] >= 80.0 and not already_strong and job_id not in existing_match_notifs:
-                        strong_matches_count += 1
-                        create_notification(
-                            title=f"Strong Match: {job_data.get('title')} at {job_data.get('company')}",
-                            message=f"Score: {round(result['score'])}/100 · Skills: {', '.join(result.get('matched_skills', [])[:4])} · Experience: {result.get('experience_explanation', 'Verified')}",
-                            type_="match",
-                            job_id=job_id,
-                            candidate_id=cand_id,
-                        )
-                        existing_match_notifs.add(job_id)
-                        notifications_sent += 1
-                else:
-                    if result.get("decision") == "insufficient_jd":
-                        insufficient_jd_count += 1
+                    upsert_match(cand_id, job_id, result)
+
+                    if result["eligible"]:
+                        new_eligible_count += 1
                         if src in per_source_breakdown:
-                            per_source_breakdown[src]["insufficient_jd"] += 1
+                            per_source_breakdown[src]["eligible"] += 1
+                        already_strong = bool(
+                            prev_match
+                            and prev_match.get("eligible") == 1
+                            and float(prev_match.get("score") or 0.0) >= 80.0
+                        )
+                        if result["score"] >= 80.0 and not already_strong and job_id not in existing_match_notifs:
+                            strong_matches_count += 1
+                            create_notification(
+                                title=f"Strong Match: {job_data.get('title')} at {job_data.get('company')}",
+                                message=f"Score: {round(result['score'])}/100 · Skills: {', '.join(result.get('matched_skills', [])[:4])} · Experience: {result.get('experience_explanation', 'Verified')}",
+                                type_="match",
+                                job_id=job_id,
+                                candidate_id=cand_id,
+                            )
+                            existing_match_notifs.add(job_id)
+                            notifications_sent += 1
                     else:
-                        reasons = " ".join(result.get("reasons", []))
-                        if "CTC Gate Failed" in reasons:
-                            ctc_rejected_count += 1
+                        if result.get("decision") == "insufficient_jd":
+                            insufficient_jd_count += 1
                             if src in per_source_breakdown:
-                                per_source_breakdown[src]["ctc_rejected"] += 1
-                        elif "Skill Gate Failed" in reasons:
-                            skill_rejected_count += 1
-                            if src in per_source_breakdown:
-                                per_source_breakdown[src]["skill_rejected"] += 1
-                        elif "Experience Gate Failed" in reasons or "below the required minimum" in reasons:
-                            experience_rejected_count += 1
-                            if src in per_source_breakdown:
-                                per_source_breakdown[src]["experience_rejected"] += 1
+                                per_source_breakdown[src]["insufficient_jd"] += 1
+                        else:
+                            reasons = " ".join(result.get("reasons", []))
+                            if "CTC Gate Failed" in reasons:
+                                ctc_rejected_count += 1
+                                if src in per_source_breakdown:
+                                    per_source_breakdown[src]["ctc_rejected"] += 1
+                            elif "Skill Gate Failed" in reasons:
+                                skill_rejected_count += 1
+                                if src in per_source_breakdown:
+                                    per_source_breakdown[src]["skill_rejected"] += 1
+                            elif "Experience Gate Failed" in reasons or "below the required minimum" in reasons:
+                                experience_rejected_count += 1
+                                if src in per_source_breakdown:
+                                    per_source_breakdown[src]["experience_rejected"] += 1
+                except Exception as job_exc:
+                    jobs_failed_count += 1
+                    if src in per_source_breakdown:
+                        per_source_breakdown[src]["jobs_failed"] += 1
+                    logger.warning(
+                        "Scheduled ingestion failed for source=%s external_id=%s (%s)",
+                        src,
+                        job_data.get("external_id"),
+                        type(job_exc).__name__,
+                    )
 
             # 5. Check and notify upcoming/overdue follow-ups
             followup_alerts = check_and_notify_followups(candidate_id=cand_id)
@@ -392,19 +412,30 @@ class BackgroundScheduler:
             )
 
             duration = round((datetime.now(timezone.utc) - start_time).total_seconds(), 1)
+            run_status = (
+                "partial"
+                if (jobs_saved_count > 0 and jobs_failed_count > 0)
+                else ("error" if (jobs_failed_count > 0 and jobs_saved_count == 0) else "success")
+            )
             self._last_run_stats = {
                 "discovered": discovered_count,
+                "saved": jobs_saved_count,
+                "failed": jobs_failed_count,
                 "eligible": new_eligible_count,
                 "strong_matches": strong_matches_count,
                 "notifications_sent": notifications_sent,
                 "duration_seconds": duration,
                 "scan_run_id": scan_run_id,
-                "error": None,
+                "error": f"{jobs_failed_count} job(s) failed during ingestion" if jobs_failed_count else None,
             }
-            logger.info(f"Scheduled discovery scan finished in {duration}s. Discovered: {discovered_count}, Eligible: {new_eligible_count}, Strong: {strong_matches_count}")
+            logger.info(
+                f"Scheduled discovery scan finished ({run_status}) in {duration}s. "
+                f"Discovered: {discovered_count}, Saved: {jobs_saved_count}, Failed: {jobs_failed_count}, "
+                f"Eligible: {new_eligible_count}, Strong: {strong_matches_count}"
+            )
 
             return {
-                "status": "success",
+                "status": run_status,
                 "stats": self._last_run_stats,
             }
 
