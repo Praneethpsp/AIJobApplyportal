@@ -727,7 +727,7 @@ export default function ImportModal({
               />
             </div>
 
-            {bulkResult && bulkResult.is_all_duplicates && (
+            {bulkResult && bulkResult.is_all_duplicates && !(bulkResult.status === 'partial' || (bulkResult.failed_count || 0) > 0) && (
               <div
                 style={{
                   margin: '14px 0',
@@ -769,31 +769,54 @@ export default function ImportModal({
               </div>
             )}
 
-            {bulkResult && !bulkResult.is_all_duplicates && (() => {
+            {bulkResult && (!bulkResult.is_all_duplicates || bulkResult.status === 'partial' || (bulkResult.failed_count || 0) > 0) && (() => {
               const importedCnt = bulkResult.imported_count ?? bulkResult.newly_saved ?? 0;
               const dupCnt = bulkResult.exact_duplicate_count ?? bulkResult.duplicates_skipped ?? 0;
               const conflictCnt = bulkResult.conflict_count ?? 0;
+              const failedCnt = bulkResult.failed_count ?? 0;
+              const isPartial = bulkResult.status === 'partial' || failedCnt > 0;
+              const savedCount = (bulkResult.saved_job_ids || []).length || importedCnt;
               const conflictItems = bulkResult.conflict_details || bulkResult.conflicts || [];
               const skippedCnt = bulkResult.skipped_count ?? (dupCnt + (bulkResult.location_rejected || 0));
               const hasConflicts = conflictCnt > 0;
+              const isWarning = hasConflicts || isPartial;
               return (
               <div
                 style={{
                   margin: '14px 0',
                   padding: '14px 16px',
                   borderRadius: 'var(--radius-sm)',
-                  background: hasConflicts ? 'rgba(245, 158, 11, 0.08)' : 'rgba(16, 185, 129, 0.1)',
-                  border: `1px solid ${hasConflicts ? 'rgba(245, 158, 11, 0.35)' : 'rgba(16, 185, 129, 0.3)'}`,
+                  background: isWarning ? 'rgba(245, 158, 11, 0.08)' : 'rgba(16, 185, 129, 0.1)',
+                  border: `1px solid ${isWarning ? 'rgba(245, 158, 11, 0.35)' : 'rgba(16, 185, 129, 0.3)'}`,
                 }}
               >
-                <div style={{ fontWeight: 700, color: hasConflicts ? 'var(--warning)' : 'var(--success)', display: 'flex', alignItems: 'center', gap: '8px', fontSize: '14px' }}>
-                  {hasConflicts ? <AlertTriangle size={18} /> : <CheckCircle2 size={18} />}
+                <div style={{ fontWeight: 700, color: isWarning ? 'var(--warning)' : 'var(--success)', display: 'flex', alignItems: 'center', gap: '8px', fontSize: '14px' }}>
+                  {isWarning ? <AlertTriangle size={18} /> : <CheckCircle2 size={18} />}
                   <span>
-                    {hasConflicts
+                    {isPartial
+                      ? `Partial Import: ${savedCount} Saved · ${failedCnt} Failed${hasConflicts ? ` · ${conflictCnt} ${conflictCnt === 1 ? 'Conflict' : 'Conflicts'}` : ''}`
+                      : hasConflicts
                       ? `Imported ${importedCnt} New ${importedCnt === 1 ? 'Job' : 'Jobs'} · ${conflictCnt} ${conflictCnt === 1 ? 'Conflict' : 'Conflicts'} Saved Separately`
                       : `Successfully Imported ${importedCnt} New ${importedCnt === 1 ? 'Job' : 'Jobs'}`}
                   </span>
                 </div>
+                {isPartial && (
+                  <div
+                    role="alert"
+                    style={{
+                      marginTop: '10px',
+                      padding: '10px 12px',
+                      borderRadius: '6px',
+                      background: 'rgba(239, 68, 68, 0.1)',
+                      border: '1px solid rgba(239, 68, 68, 0.35)',
+                      color: '#fca5a5',
+                      fontSize: '12px',
+                      lineHeight: 1.45,
+                    }}
+                  >
+                    <strong>Partial Failure:</strong> {savedCount} {savedCount === 1 ? 'job was' : 'jobs were'} saved, while {failedCnt} {failedCnt === 1 ? 'job' : 'jobs'} failed to persist and {failedCnt === 1 ? 'was' : 'were'} omitted from evaluation.
+                  </div>
+                )}
                 <div className="grid-cols-4" style={{ textAlign: 'center', margin: '12px 0 8px', gap: '8px' }}>
                   <div style={{ background: 'var(--bg-input)', padding: '8px', borderRadius: '4px' }}>
                     <b style={{ fontSize: '16px', color: 'var(--success)' }}>{importedCnt}</b>
@@ -971,6 +994,7 @@ export default function ImportModal({
 
             {bulkError && (
               <div
+                role="alert"
                 style={{
                   margin: '14px 0',
                   padding: '12px',
@@ -981,7 +1005,7 @@ export default function ImportModal({
                   fontSize: '13px',
                 }}
               >
-                ⚠️ {bulkError}
+                ⚠️ Import failed: {bulkError}
               </div>
             )}
 

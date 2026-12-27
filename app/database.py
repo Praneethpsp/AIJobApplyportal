@@ -1475,6 +1475,7 @@ def upsert_job_detailed(job: dict[str, Any]) -> dict[str, Any]:
     from .availability import detect_unavailable_from_job
     from .deduplication import canonicalize_url, compute_simhash
     from .employer_confirm import detect_ats_vendor, detect_via_channel
+    from .identity import normalize_namespace
 
     incoming_avail_raw = _coerce_job_str(job.get("availability_status")).strip().lower()
     incoming_closed_reason = _coerce_job_str(job.get("closed_reason")).strip()
@@ -1547,6 +1548,205 @@ def upsert_job_detailed(job: dict[str, Any]) -> dict[str, Any]:
     conflict_info: dict[str, Any] | None = None
     action = "inserted"
 
+    def _execute_trusted_update(
+        conn: sqlite3.Connection,
+        target_row: sqlite3.Row,
+        *,
+        effective_external_id: str,
+        extra_raw: dict[str, Any] | None = None,
+    ) -> int:
+        stored_title = _coerce_job_str(target_row["title"])
+        stored_company = _coerce_job_str(target_row["company"])
+        stored_location = _coerce_job_str(target_row["location"])
+        stored_wm = _coerce_job_str(target_row["work_mode"]).strip()
+        stored_emp = _coerce_job_str(target_row["employment_type"]).strip()
+        stored_url = _coerce_job_str(target_row["url"])
+        stored_app_url = _coerce_job_str(target_row["application_url"])
+        stored_source = _coerce_job_str(target_row["source"])
+        stored_posted = target_row["posted_at"]
+        stored_exp = _coerce_job_str(target_row["experience_text"])
+        stored_jd_status = _coerce_job_str(target_row["jd_status"]) or "SNIPPET_ONLY"
+        stored_desc = _coerce_job_str(target_row["description"])
+        stored_salary = _coerce_job_str(target_row["salary"])
+        stored_skills = _parse_json_list(target_row["skills_json"])
+        stored_avail = _coerce_job_str(target_row["availability_status"]).strip().lower()
+        stored_closed_reason = _coerce_job_str(target_row["closed_reason"]).strip()
+        stored_ats_vendor = _coerce_job_str(target_row["ats_vendor"]).strip()
+        stored_via_channel = _coerce_job_str(target_row["via_channel"]).strip()
+        stored_canonical = _coerce_job_str(target_row["canonical_key"])
+        stored_ctc_bucket = _coerce_job_str(target_row["ctc_bucket"])
+        stored_dedup_key = target_row["dedup_key"]
+
+        final_title = title_raw if title_raw.strip() else stored_title
+        final_company = company_val if company_val.strip() else stored_company
+        final_location = location_val if location_val.strip() else stored_location
+        if stored_wm and stored_wm.lower() != "any" and (not raw_work_mode or raw_work_mode.lower() == "any"):
+            final_work_mode = stored_wm
+        else:
+            final_work_mode = raw_work_mode or stored_wm or "any"
+        final_emp_type = raw_emp_type or stored_emp or "full-time"
+        final_url = url_val if url_val.strip() else stored_url
+        final_app_url = application_url_val if application_url_val.strip() else stored_app_url
+        final_source = raw_source or stored_source or "manual"
+        final_posted_at = posted_at_val if posted_at_val is not None else stored_posted
+        final_exp = experience_text_val if experience_text_val.strip() else stored_exp
+
+        if insert_jd_status == "FULL_JD_AVAILABLE" or stored_jd_status == "FULL_JD_AVAILABLE":
+            final_jd_status = "FULL_JD_AVAILABLE"
+        else:
+            final_jd_status = raw_jd_status or stored_jd_status
+
+        if stored_jd_status == "FULL_JD_AVAILABLE" and raw_jd_status != "FULL_JD_AVAILABLE":
+            final_desc = stored_desc
+        elif len(description_val) >= len(stored_desc):
+            final_desc = description_val
+        else:
+            final_desc = stored_desc
+
+        # Compute simhash strictly from the retained description.
+        final_simhash = compute_simhash(final_desc)
+
+        final_salary = salary_val if salary_val.strip() else stored_salary
+        final_skills = skills_list if skills_list else stored_skills
+        merged_incoming_raw = dict(raw_obj)
+        if extra_raw:
+            merged_incoming_raw = _merge_nested_dicts(merged_incoming_raw, extra_raw)
+        final_raw = _merge_job_raw_json(target_row["raw_json"], merged_incoming_raw)
+
+        if is_closed:
+            final_avail = "closed"
+            final_closed_reason = incoming_closed_reason or detected_reason or stored_closed_reason
+        elif incoming_avail_raw == "open":
+            final_avail = "open"
+            final_closed_reason = ""
+        elif incoming_avail_raw:
+            final_avail = incoming_avail_raw
+            final_closed_reason = incoming_closed_reason or stored_closed_reason
+        else:
+            final_avail = stored_avail or "open"
+            final_closed_reason = stored_closed_reason
+
+        if explicit_ats_vendor:
+            final_ats_vendor = explicit_ats_vendor
+        elif has_url_or_source and detected_ats_vendor and not stored_ats_vendor:
+            final_ats_vendor = detected_ats_vendor
+        else:
+            final_ats_vendor = stored_ats_vendor or detected_ats_vendor
+
+        if explicit_via_channel:
+            final_via_channel = explicit_via_channel
+        elif has_url_or_source and detected_via_channel and not stored_via_channel:
+            final_via_channel = detected_via_channel
+        else:
+            final_via_channel = stored_via_channel or detected_via_channel
+
+        final_employer_confirmed = max(
+            1 if (job.get("employer_confirmed") or final_via_channel == "Direct Employer ATS") else 0,
+            int(target_row["employer_confirmed"] or 0),
+        )
+        final_repost_count = max(repost_count, int(target_row["repost_count"] or 0))
+        final_cross_listed = max(cross_listed_count, int(target_row["cross_listed_count"] or 0))
+        final_dedup_key = dedup_key_val if dedup_key_val is not None else stored_dedup_key
+        final_canonical = canonical_key if canonical_key.strip() else stored_canonical
+        final_ctc_bucket = ctc_bucket if ctc_bucket.strip() else stored_ctc_bucket
+        final_sal_min = salary_min_inr if salary_min_inr is not None else target_row["salary_min_inr"]
+        final_sal_max = salary_max_inr if salary_max_inr is not None else target_row["salary_max_inr"]
+        final_sal_curr = (
+            salary_currency
+            if salary_currency is not None and str(salary_currency).strip()
+            else target_row["salary_currency"]
+        )
+        final_sal_disc = salary_disclosed if salary_disclosed is not None else target_row["salary_disclosed"]
+        final_sources = _merge_job_sources(target_row["sources_json"], job.get("sources"), job.get("all_sources"))
+
+        saved_id = int(target_row["id"])
+        conn.execute(
+            """
+            UPDATE jobs SET
+                dedup_key=?,
+                title=?,
+                company=?,
+                location=?,
+                work_mode=?,
+                employment_type=?,
+                url=?,
+                application_url=?,
+                source=?,
+                posted_at=?,
+                experience_text=?,
+                jd_status=?,
+                description=?,
+                salary=?,
+                skills_json=?,
+                raw_json=?,
+                availability_status=?,
+                closed_reason=?,
+                simhash=?,
+                ats_vendor=?,
+                via_channel=?,
+                employer_confirmed=?,
+                repost_count=?,
+                cross_listed_count=?,
+                canonical_key=?,
+                ctc_bucket=?,
+                salary_min_inr=?,
+                salary_max_inr=?,
+                salary_currency=?,
+                salary_disclosed=?,
+                sources_json=?,
+                last_checked_at=CURRENT_TIMESTAMP
+            WHERE id=?
+            """,
+            (
+                final_dedup_key,
+                final_title,
+                final_company,
+                final_location,
+                final_work_mode,
+                final_emp_type,
+                final_url,
+                final_app_url,
+                final_source,
+                final_posted_at,
+                final_exp,
+                final_jd_status,
+                final_desc,
+                final_salary,
+                json.dumps(final_skills),
+                json.dumps(final_raw),
+                final_avail,
+                final_closed_reason,
+                final_simhash,
+                final_ats_vendor,
+                final_via_channel,
+                final_employer_confirmed,
+                final_repost_count,
+                final_cross_listed,
+                final_canonical,
+                final_ctc_bucket,
+                final_sal_min,
+                final_sal_max,
+                final_sal_curr,
+                final_sal_disc,
+                json.dumps(final_sources),
+                saved_id,
+            ),
+        )
+        return saved_id
+
+    def _find_matching_source_rows(conn: sqlite3.Connection, target_source: str) -> list[str]:
+        target_norm = target_source.strip().lower()
+        if not target_norm:
+            return []
+        distinct_rows = conn.execute(
+            "SELECT DISTINCT source FROM jobs WHERE source IS NOT NULL"
+        ).fetchall()
+        return [
+            str(r["source"])
+            for r in distinct_rows
+            if str(r["source"] or "").strip().lower() == target_norm
+        ]
+
     with get_write_conn() as conn:
         existing_row = None
         if external_id:
@@ -1580,10 +1780,70 @@ def upsert_job_detailed(job: dict[str, Any]) -> dict[str, Any]:
                         if cross_source_trusted_conflict
                         else "untrusted_external_id_conflict"
                     )
-                    provisional_ext_id = build_provisional_external_id(external_id, job)
+                    base_external_id = external_id
+
+                    # F-25: For repeated trusted rescans hitting an F-03 cross-source conflict,
+                    # reuse and sparse-update the existing provisional row created for this same
+                    # (source, base_external_id) instead of inserting duplicate :prov: rows.
+                    if cross_source_trusted_conflict:
+                        ns = normalize_namespace(insert_source, "import")
+                        matched_src_labels = _find_matching_source_rows(conn, insert_source)
+                        if matched_src_labels:
+                            placeholders = ",".join("?" for _ in matched_src_labels)
+                            prov_rows = conn.execute(
+                                f"SELECT * FROM jobs WHERE source IN ({placeholders}) AND external_id LIKE ? ORDER BY id ASC",
+                                (*matched_src_labels, f"{ns}:prov:%"),
+                            ).fetchall()
+                            for prov_row in prov_rows:
+                                raw_parsed: dict[str, Any] = {}
+                                try:
+                                    loaded = json.loads(prov_row["raw_json"] or "{}")
+                                    if isinstance(loaded, dict):
+                                        raw_parsed = loaded
+                                except Exception:
+                                    raw_parsed = {}
+                                origin = raw_parsed.get("conflict_origin")
+                                if (
+                                    isinstance(origin, dict)
+                                    and str(origin.get("requested_external_id") or "") == base_external_id
+                                    and str(origin.get("source") or "").strip().lower() == incoming_source_norm
+                                ):
+                                    prov_ext_id = str(prov_row["external_id"])
+                                    saved_id = _execute_trusted_update(
+                                        conn,
+                                        prov_row,
+                                        effective_external_id=prov_ext_id,
+                                        extra_raw={
+                                            "conflict_origin": {
+                                                "requested_external_id": base_external_id,
+                                                "source": incoming_source_norm,
+                                            }
+                                        },
+                                    )
+                                    conflict_info = {
+                                        "supplied_external_id": base_external_id,
+                                        "requested_external_id": base_external_id,
+                                        "provisional_external_id": prov_ext_id,
+                                        "existing_job_id": int(existing_row["id"]),
+                                        "saved_job_id": saved_id,
+                                        "company": company_val,
+                                        "title": title_raw or "Untitled role",
+                                        "reason": conflict_reason,
+                                        "source": insert_source,
+                                        "mismatched_fields": mismatched_fields,
+                                    }
+                                    return {
+                                        "job_id": saved_id,
+                                        "external_id": prov_ext_id,
+                                        "action": "updated",
+                                        "identity_trust": trust.value,
+                                        "conflict": conflict_info,
+                                    }
+
+                    provisional_ext_id = build_provisional_external_id(base_external_id, job)
                     conflict_info = {
-                        "supplied_external_id": external_id,
-                        "requested_external_id": external_id,
+                        "supplied_external_id": base_external_id,
+                        "requested_external_id": base_external_id,
                         "provisional_external_id": provisional_ext_id,
                         "existing_job_id": int(existing_row["id"]),
                         "company": company_val,
@@ -1595,13 +1855,23 @@ def upsert_job_detailed(job: dict[str, Any]) -> dict[str, Any]:
                     logger.warning(
                         "Import identity conflict for external_id=%r (trust=%s, reason=%s, existing job_id=%s, mismatched=%s); "
                         "saving incoming record under provisional external_id=%r",
-                        external_id,
+                        base_external_id,
                         trust.value,
                         conflict_reason,
                         existing_row["id"],
                         mismatched_fields,
                         provisional_ext_id,
                     )
+                    if cross_source_trusted_conflict:
+                        raw_obj = _merge_nested_dicts(
+                            raw_obj,
+                            {
+                                "conflict_origin": {
+                                    "requested_external_id": base_external_id,
+                                    "source": incoming_source_norm,
+                                }
+                            },
+                        )
                     external_id = provisional_ext_id
                     existing_prov = conn.execute(
                         "SELECT id FROM jobs WHERE external_id=?",
@@ -1618,180 +1888,10 @@ def upsert_job_detailed(job: dict[str, Any]) -> dict[str, Any]:
                         }
                     action = "conflict_inserted"
                 else:
-                    # Trusted in-place update inside the same BEGIN IMMEDIATE transaction.
-                    stored_title = _coerce_job_str(existing_row["title"])
-                    stored_company = _coerce_job_str(existing_row["company"])
-                    stored_location = _coerce_job_str(existing_row["location"])
-                    stored_wm = _coerce_job_str(existing_row["work_mode"]).strip()
-                    stored_emp = _coerce_job_str(existing_row["employment_type"]).strip()
-                    stored_url = _coerce_job_str(existing_row["url"])
-                    stored_app_url = _coerce_job_str(existing_row["application_url"])
-                    stored_source = _coerce_job_str(existing_row["source"])
-                    stored_posted = existing_row["posted_at"]
-                    stored_exp = _coerce_job_str(existing_row["experience_text"])
-                    stored_jd_status = _coerce_job_str(existing_row["jd_status"]) or "SNIPPET_ONLY"
-                    stored_desc = _coerce_job_str(existing_row["description"])
-                    stored_salary = _coerce_job_str(existing_row["salary"])
-                    stored_skills = _parse_json_list(existing_row["skills_json"])
-                    stored_avail = _coerce_job_str(existing_row["availability_status"]).strip().lower()
-                    stored_closed_reason = _coerce_job_str(existing_row["closed_reason"]).strip()
-                    stored_ats_vendor = _coerce_job_str(existing_row["ats_vendor"]).strip()
-                    stored_via_channel = _coerce_job_str(existing_row["via_channel"]).strip()
-                    stored_canonical = _coerce_job_str(existing_row["canonical_key"])
-                    stored_ctc_bucket = _coerce_job_str(existing_row["ctc_bucket"])
-                    stored_dedup_key = existing_row["dedup_key"]
-
-                    final_title = title_raw if title_raw.strip() else stored_title
-                    final_company = company_val if company_val.strip() else stored_company
-                    final_location = location_val if location_val.strip() else stored_location
-                    if stored_wm and stored_wm.lower() != "any" and (not raw_work_mode or raw_work_mode.lower() == "any"):
-                        final_work_mode = stored_wm
-                    else:
-                        final_work_mode = raw_work_mode or stored_wm or "any"
-                    final_emp_type = raw_emp_type or stored_emp or "full-time"
-                    final_url = url_val if url_val.strip() else stored_url
-                    final_app_url = application_url_val if application_url_val.strip() else stored_app_url
-                    final_source = raw_source or stored_source or "manual"
-                    final_posted_at = posted_at_val if posted_at_val is not None else stored_posted
-                    final_exp = experience_text_val if experience_text_val.strip() else stored_exp
-
-                    if insert_jd_status == "FULL_JD_AVAILABLE" or stored_jd_status == "FULL_JD_AVAILABLE":
-                        final_jd_status = "FULL_JD_AVAILABLE"
-                    else:
-                        final_jd_status = raw_jd_status or stored_jd_status
-
-                    if stored_jd_status == "FULL_JD_AVAILABLE" and raw_jd_status != "FULL_JD_AVAILABLE":
-                        final_desc = stored_desc
-                    elif len(description_val) >= len(stored_desc):
-                        final_desc = description_val
-                    else:
-                        final_desc = stored_desc
-
-                    # Compute simhash strictly from the retained description.
-                    final_simhash = compute_simhash(final_desc)
-
-                    final_salary = salary_val if salary_val.strip() else stored_salary
-                    final_skills = skills_list if skills_list else stored_skills
-                    final_raw = _merge_job_raw_json(existing_row["raw_json"], raw_obj)
-
-                    if is_closed:
-                        final_avail = "closed"
-                        final_closed_reason = incoming_closed_reason or detected_reason or stored_closed_reason
-                    elif incoming_avail_raw == "open":
-                        final_avail = "open"
-                        final_closed_reason = ""
-                    elif incoming_avail_raw:
-                        final_avail = incoming_avail_raw
-                        final_closed_reason = incoming_closed_reason or stored_closed_reason
-                    else:
-                        final_avail = stored_avail or "open"
-                        final_closed_reason = stored_closed_reason
-
-                    if explicit_ats_vendor:
-                        final_ats_vendor = explicit_ats_vendor
-                    elif has_url_or_source and detected_ats_vendor and not stored_ats_vendor:
-                        final_ats_vendor = detected_ats_vendor
-                    else:
-                        final_ats_vendor = stored_ats_vendor or detected_ats_vendor
-
-                    if explicit_via_channel:
-                        final_via_channel = explicit_via_channel
-                    elif has_url_or_source and detected_via_channel and not stored_via_channel:
-                        final_via_channel = detected_via_channel
-                    else:
-                        final_via_channel = stored_via_channel or detected_via_channel
-
-                    final_employer_confirmed = max(
-                        1 if (job.get("employer_confirmed") or final_via_channel == "Direct Employer ATS") else 0,
-                        int(existing_row["employer_confirmed"] or 0),
-                    )
-                    final_repost_count = max(repost_count, int(existing_row["repost_count"] or 0))
-                    final_cross_listed = max(cross_listed_count, int(existing_row["cross_listed_count"] or 0))
-                    final_dedup_key = dedup_key_val if dedup_key_val is not None else stored_dedup_key
-                    final_canonical = canonical_key if canonical_key.strip() else stored_canonical
-                    final_ctc_bucket = ctc_bucket if ctc_bucket.strip() else stored_ctc_bucket
-                    final_sal_min = salary_min_inr if salary_min_inr is not None else existing_row["salary_min_inr"]
-                    final_sal_max = salary_max_inr if salary_max_inr is not None else existing_row["salary_max_inr"]
-                    final_sal_curr = (
-                        salary_currency
-                        if salary_currency is not None and str(salary_currency).strip()
-                        else existing_row["salary_currency"]
-                    )
-                    final_sal_disc = salary_disclosed if salary_disclosed is not None else existing_row["salary_disclosed"]
-                    final_sources = _merge_job_sources(existing_row["sources_json"], job.get("sources"), job.get("all_sources"))
-
-                    saved_id = int(existing_row["id"])
-                    conn.execute(
-                        """
-                        UPDATE jobs SET
-                            dedup_key=?,
-                            title=?,
-                            company=?,
-                            location=?,
-                            work_mode=?,
-                            employment_type=?,
-                            url=?,
-                            application_url=?,
-                            source=?,
-                            posted_at=?,
-                            experience_text=?,
-                            jd_status=?,
-                            description=?,
-                            salary=?,
-                            skills_json=?,
-                            raw_json=?,
-                            availability_status=?,
-                            closed_reason=?,
-                            simhash=?,
-                            ats_vendor=?,
-                            via_channel=?,
-                            employer_confirmed=?,
-                            repost_count=?,
-                            cross_listed_count=?,
-                            canonical_key=?,
-                            ctc_bucket=?,
-                            salary_min_inr=?,
-                            salary_max_inr=?,
-                            salary_currency=?,
-                            salary_disclosed=?,
-                            sources_json=?,
-                            last_checked_at=CURRENT_TIMESTAMP
-                        WHERE id=?
-                        """,
-                        (
-                            final_dedup_key,
-                            final_title,
-                            final_company,
-                            final_location,
-                            final_work_mode,
-                            final_emp_type,
-                            final_url,
-                            final_app_url,
-                            final_source,
-                            final_posted_at,
-                            final_exp,
-                            final_jd_status,
-                            final_desc,
-                            final_salary,
-                            json.dumps(final_skills),
-                            json.dumps(final_raw),
-                            final_avail,
-                            final_closed_reason,
-                            final_simhash,
-                            final_ats_vendor,
-                            final_via_channel,
-                            final_employer_confirmed,
-                            final_repost_count,
-                            final_cross_listed,
-                            final_canonical,
-                            final_ctc_bucket,
-                            final_sal_min,
-                            final_sal_max,
-                            final_sal_curr,
-                            final_sal_disc,
-                            json.dumps(final_sources),
-                            saved_id,
-                        ),
+                    saved_id = _execute_trusted_update(
+                        conn,
+                        existing_row,
+                        effective_external_id=external_id,
                     )
                     return {
                         "job_id": saved_id,
@@ -1801,35 +1901,30 @@ def upsert_job_detailed(job: dict[str, Any]) -> dict[str, Any]:
                         "conflict": None,
                     }
 
-        # F-09 / F-16: Secondary lookup for untrusted imports whose ID format differs from a scanned row
-        # (e.g. naukri:123 or naukri:naukri-123 vs naukri-123). Use index-friendly source IN (...) filter
-        # (hits idx_jobs_source) with deterministic ORDER BY id ASC, and never mutate the scanned row.
+        # F-09 / F-24: Secondary lookup for untrusted imports whose ID format differs from a scanned row.
+        # Match stored source labels case-insensitively/trimmed via covering index idx_jobs_source, then
+        # query only the matched exact source strings with deterministic ORDER BY id ASC.
         if not id_context_trusted and existing_row is None:
             incoming_canon_url = canonicalize_url(url_val or application_url_val)
             if incoming_canon_url and raw_source:
-                source_variants = list(dict.fromkeys([
-                    raw_source,
-                    raw_source.lower(),
-                    raw_source.upper(),
-                    raw_source.title(),
-                    raw_source.capitalize(),
-                ]))
-                placeholders = ",".join("?" for _ in source_variants)
-                url_candidates = conn.execute(
-                    f"SELECT id, external_id, source, company, title, location, url, application_url "
-                    f"FROM jobs WHERE source IN ({placeholders}) AND (url != '' OR application_url != '') "
-                    f"ORDER BY id ASC",
-                    tuple(source_variants),
-                ).fetchall()
-                for cand_row in url_candidates:
-                    if matches_untrusted_core_identity_and_url(cand_row, job):
-                        return {
-                            "job_id": int(cand_row["id"]),
-                            "external_id": cand_row["external_id"],
-                            "action": "duplicate",
-                            "identity_trust": trust.value,
-                            "conflict": None,
-                        }
+                matched_sources = _find_matching_source_rows(conn, raw_source)
+                if matched_sources:
+                    placeholders = ",".join("?" for _ in matched_sources)
+                    url_candidates = conn.execute(
+                        f"SELECT id, external_id, source, company, title, location, url, application_url "
+                        f"FROM jobs WHERE source IN ({placeholders}) AND (url != '' OR application_url != '') "
+                        f"ORDER BY id ASC",
+                        tuple(matched_sources),
+                    ).fetchall()
+                    for cand_row in url_candidates:
+                        if matches_untrusted_core_identity_and_url(cand_row, job):
+                            return {
+                                "job_id": int(cand_row["id"]),
+                                "external_id": cand_row["external_id"],
+                                "action": "duplicate",
+                                "identity_trust": trust.value,
+                                "conflict": None,
+                            }
 
         # New insert path: default unset availability_status to "open"
         if is_closed:
@@ -2465,6 +2560,7 @@ def get_portal_run_history(
 def update_source_run_metrics(
     run_id: int,
     *,
+    status: str | None = None,
     jobs_saved: int | None = None,
     jobs_failed: int | None = None,
     raw_found: int | None = None,
@@ -2481,6 +2577,7 @@ def update_source_run_metrics(
         conn.execute(
             """
             UPDATE source_runs SET
+                status=COALESCE(?, status),
                 jobs_saved=COALESCE(?, jobs_saved),
                 jobs_failed=COALESCE(?, jobs_failed),
                 raw_found=COALESCE(?, raw_found),
@@ -2495,6 +2592,7 @@ def update_source_run_metrics(
             WHERE id=?
             """,
             (
+                status,
                 jobs_saved,
                 jobs_failed,
                 raw_found,

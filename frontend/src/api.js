@@ -33,7 +33,13 @@ export async function request(endpoint, options = {}) {
     let errorMsg = 'API request failed';
     try {
       const errData = await res.json();
-      errorMsg = errData.detail || errData.message || errorMsg;
+      if (typeof errData.detail === 'string') {
+        errorMsg = errData.detail;
+      } else if (errData.detail && typeof errData.detail === 'object') {
+        errorMsg = errData.detail.message || JSON.stringify(errData.detail);
+      } else if (errData.message) {
+        errorMsg = errData.message;
+      }
     } catch {
       errorMsg = `Error ${res.status}: ${res.statusText}`;
     }

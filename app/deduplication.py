@@ -255,6 +255,7 @@ def deduplicate_jobs_detailed(
         build_provisional_external_id,
         find_job_content_mismatches,
         is_trusted_identity,
+        matches_untrusted_core_identity_and_url,
         normalize_identity_text,
         normalize_identity_trust,
     )
@@ -621,7 +622,7 @@ def deduplicate_jobs_detailed(
         job["canonical_key"] = canonical_k
         job["all_sources"] = [job.get("source")] if job.get("source") else []
 
-        # 1. Same external_id inside the batch: exact dup vs trusted precedence (F-18) vs trusted same-source merge vs conflict
+        # 1. Same external_id inside the batch: exact dup vs trusted precedence (F-18/F-26) vs trusted same-source merge vs conflict
         if ext_id and ext_id in seen_by_ext_id:
             existing = seen_by_ext_id[ext_id]
             ex_trusted = is_trusted_identity(existing.get(EXTERNAL_ID_TRUST_KEY))
@@ -635,10 +636,61 @@ def deduplicate_jobs_detailed(
                     _merge_source(existing, job.get("source"))
                 continue
 
-            # F-18: Untrusted arrived first and trusted arrived second with same external_id -> trusted wins.
+            # F-18 / F-26: Untrusted arrived first and trusted arrived second with same external_id.
             if not ex_trusted and in_trusted:
-                _merge_trusted_over_untrusted(existing, job, existing)
-                exact_duplicate_count += 1
+                if matches_untrusted_core_identity_and_url(existing, job):
+                    _merge_trusted_over_untrusted(existing, job, existing)
+                    exact_duplicate_count += 1
+                    continue
+
+                # Different posting: promote trusted to hold native external_id and retain
+                # the distinct untrusted record separately as a provisional conflict (symmetric
+                # with [trusted, untrusted]).
+                untrusted_copy = dict(existing)
+                untrusted_url = canonicalize_url(str(untrusted_copy.get("url") or untrusted_copy.get("application_url") or ""))
+                untrusted_dedup_k = untrusted_copy.get("dedup_key")
+                provisional_ext_id = build_provisional_external_id(ext_id, untrusted_copy)
+
+                # Replace `existing` in place so unique_jobs keeps trusted under the native ID first.
+                existing.clear()
+                existing.update(job)
+                _absorb_trusted_id(existing, job)
+                seen_by_ext_id[ext_id] = existing
+                if untrusted_url and untrusted_url != canon_url and untrusted_url in seen_by_url:
+                    seen_by_url[untrusted_url] = [x for x in seen_by_url[untrusted_url] if x is not existing]
+                if untrusted_dedup_k and untrusted_dedup_k != dedup_k and untrusted_dedup_k in seen_by_dedup_key:
+                    seen_by_dedup_key[untrusted_dedup_k] = [x for x in seen_by_dedup_key[untrusted_dedup_k] if x is not existing]
+                _register_url(canon_url, existing)
+                _register_dedup_key(dedup_k, existing)
+
+                if provisional_ext_id in seen_by_ext_id:
+                    existing_prov = seen_by_ext_id[provisional_ext_id]
+                    if not find_job_content_mismatches(existing_prov, untrusted_copy):
+                        exact_duplicate_count += 1
+                        _merge_source(existing_prov, untrusted_copy.get("source"))
+                        continue
+
+                untrusted_copy["external_id"] = provisional_ext_id
+                untrusted_copy[EXTERNAL_ID_TRUST_KEY] = IdentityTrust.UNTRUSTED.value
+                conflict_entry = {
+                    "row_index": row_index,
+                    "supplied_external_id": ext_id,
+                    "provisional_external_id": provisional_ext_id,
+                    "company": str(untrusted_copy.get("company") or ""),
+                    "title": str(untrusted_copy.get("title") or ""),
+                    "reason": "duplicate_external_id_content_mismatch",
+                    "mismatched_fields": mismatches,
+                    "batch_primary_external_id": ext_id,
+                    "existing_job_id": None,
+                    "saved_job_id": None,
+                }
+                untrusted_copy["_batch_conflict"] = conflict_entry
+                conflict_details.append(conflict_entry)
+                seen_by_ext_id[provisional_ext_id] = untrusted_copy
+                _register_url(untrusted_url, untrusted_copy)
+                if untrusted_dedup_k:
+                    _register_dedup_key(untrusted_dedup_k, untrusted_copy)
+                _append_kept(untrusted_copy)
                 continue
 
             if _can_merge_trusted_same_id(existing, job):

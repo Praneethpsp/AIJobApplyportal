@@ -179,13 +179,13 @@ def extract_visible_text(html_text: str) -> tuple[str, str]:
     try:
         tree = html.fromstring(html_text)
         title_nodes = tree.xpath("//title//text()")
-        page_title = " ".join("".join(title_nodes).split()) if title_nodes else ""
+        page_title = " ".join(" ".join(title_nodes).split()) if title_nodes else ""
         for bad in tree.xpath("//script|//style|//noscript|//svg"):
             parent = bad.getparent()
             if parent is not None:
                 parent.remove(bad)
         nodes = tree.xpath("//body//text()") or tree.xpath("//text()")
-        visible = " ".join("".join(nodes).split()) if nodes else ""
+        visible = " ".join(" ".join(nodes).split()) if nodes else ""
         return visible, page_title
     except Exception:
         cleaned = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", html_text, flags=re.I | re.S)

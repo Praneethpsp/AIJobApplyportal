@@ -609,10 +609,15 @@ export default function App() {
       const importedCnt = res.imported_count ?? res.newly_saved ?? 0;
       const dupCnt = res.exact_duplicate_count ?? res.duplicates_skipped ?? 0;
       const conflictCnt = res.conflict_count ?? 0;
+      const failedCnt = res.failed_count ?? 0;
       const parts = [`Imported ${importedCnt} new`];
       if (dupCnt > 0) parts.push(`${dupCnt} duplicate${dupCnt === 1 ? '' : 's'} skipped`);
       if (conflictCnt > 0) parts.push(`${conflictCnt} conflict${conflictCnt === 1 ? '' : 's'} saved separately`);
-      showToast(`${parts.join(' · ')} (${res.passed_hard_gates || 0} eligible).`, conflictCnt > 0 ? 'info' : 'success');
+      if (failedCnt > 0) parts.push(`${failedCnt} failed`);
+      showToast(
+        `${parts.join(' · ')} (${res.passed_hard_gates || 0} eligible).`,
+        failedCnt > 0 ? 'error' : conflictCnt > 0 ? 'info' : 'success'
+      );
       return res;
     } finally {
       setIsImporting(false);

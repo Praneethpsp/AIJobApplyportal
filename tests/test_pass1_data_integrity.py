@@ -1011,6 +1011,51 @@ def test_f08_f20_five_non_open_200_pages_stay_closed_and_inline_signin_reopens(i
     assert reopened["closed_reason"] == ""
 
 
+def test_f27_minified_html_challenge_keeps_closed_job_closed(isolated_db: Path):
+    created = upsert_job_detailed({
+        "external_id": "shine-f27-1",
+        "source": "shine",
+        "title": "Backend Engineer",
+        "company": "MinLabs",
+        "location": "Bengaluru",
+        "url": "https://www.shine.com/jobs/backend-engineer/777",
+        "description": "Closed posting JD.",
+        "availability_status": "closed",
+        "closed_reason": "Prior HTTP 404.",
+        EXTERNAL_ID_TRUST_KEY: IdentityTrust.VERIFIED_NATIVE.value,
+    })
+    job_id = created["job_id"]
+
+    # Minified HTML with no whitespace between tags outside <main>
+    minified_html = (
+        "<html><body><div>Verify</div><div>you are human</div>"
+        '<script type="application/ld+json">'
+        + json.dumps({
+            "@context": "https://schema.org",
+            "@type": "JobPosting",
+            "title": "Backend Engineer",
+            "description": "Backend Engineer working with Python and PostgreSQL on cloud APIs.",
+        })
+        + "</script></body></html>"
+    )
+    resp = MagicMock(status_code=200, text=minified_html, url="https://www.shine.com/jobs/backend-engineer/777")
+    with patch("app.fetcher.httpx.get", return_value=resp), patch("app.availability.httpx.get", return_value=resp):
+        enriched = fetch_full_job_description({
+            "external_id": "shine-f27-1",
+            "source": "shine",
+            "title": "Backend Engineer",
+            "company": "MinLabs",
+            "location": "Bengaluru",
+            "url": "https://www.shine.com/jobs/backend-engineer/777",
+            "description": "Short snippet.",
+        }, check_availability=True)
+    assert enriched["availability_status"] is None
+    upsert_job_detailed({**enriched, EXTERNAL_ID_TRUST_KEY: IdentityTrust.VERIFIED_NATIVE.value})
+    stored = get_job(job_id)
+    assert stored["availability_status"] == "closed"
+    assert stored["closed_reason"] == "Prior HTTP 404."
+
+
 def test_f10_quick_import_rejects_unrelated_cross_source_merge_and_tracks_absorbed_ids():
     import itertools
 

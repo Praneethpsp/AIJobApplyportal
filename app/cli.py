@@ -235,7 +235,7 @@ def run_scan_command(args: argparse.Namespace) -> None:
                             add_notification(
                                 title=f"Strong Match Found: {j_dict.get('title')} at {j_dict.get('company')}",
                                 message=f"Match score: {result['score']:.1f}% ({j_dict.get('location')}).",
-                                category="strong_match",
+                                type_="strong_match",
                                 job_id=j_id,
                             )
                     else:

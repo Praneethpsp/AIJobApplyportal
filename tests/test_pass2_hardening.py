@@ -37,8 +37,10 @@ def isolated_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 # --- Group A: F-18, F-19, F-21 ---
 
 
-def test_f18_same_external_id_untrusted_then_trusted_lets_trusted_win():
-    untrusted_first = {
+def test_f18_and_f26_same_external_id_symmetric_trust_and_conflict_handling():
+    # 1. F-26: Different postings sharing external_id keep BOTH in both arrival orders,
+    #    with trusted holding the native ID and untrusted preserved as provisional.
+    untrusted_diff = {
         "external_id": "instahyre-900100",
         "source": "manual",
         "title": "Poisoned Title",
@@ -50,7 +52,7 @@ def test_f18_same_external_id_untrusted_then_trusted_lets_trusted_win():
         "description": "Untrusted payload trying to squat on external_id with longer text padding." * 3,
         EXTERNAL_ID_TRUST_KEY: IdentityTrust.UNTRUSTED.value,
     }
-    trusted_second = {
+    trusted_rec = {
         "external_id": "instahyre-900100",
         "source": "instahyre",
         "title": "Senior Python Engineer",
@@ -63,25 +65,44 @@ def test_f18_same_external_id_untrusted_then_trusted_lets_trusted_win():
         EXTERNAL_ID_TRUST_KEY: IdentityTrust.VERIFIED_NATIVE.value,
     }
 
-    unique, stats = deduplicate_jobs_detailed([untrusted_first, trusted_second], strict_imports=False)
-    assert len(unique) == 1
-    assert stats["conflict_count"] == 0
-    kept = unique[0]
-    assert kept["external_id"] == "instahyre-900100"
-    assert ":prov:" not in kept["external_id"]
-    assert kept["source"] == "instahyre"
-    assert kept["title"] == "Senior Python Engineer"
-    assert kept["company"] == "SynthCorp"
-    assert kept["url"] == trusted_second["url"]
-    assert kept["description"] == trusted_second["description"]
-    assert kept["availability_status"] == "open"
-    assert kept["closed_reason"] == ""
-    assert kept[EXTERNAL_ID_TRUST_KEY] == IdentityTrust.VERIFIED_NATIVE.value
-    assert kept["all_sources"] == ["instahyre", "manual"]
+    for order_label, batch in (
+        ("untrusted_first", [untrusted_diff, trusted_rec]),
+        ("trusted_first", [trusted_rec, untrusted_diff]),
+    ):
+        unique, stats = deduplicate_jobs_detailed(batch, strict_imports=False)
+        assert len(unique) == 2, f"{order_label}: expected 2 kept jobs"
+        assert stats["conflict_count"] == 1, f"{order_label}: expected 1 conflict"
+        primary, prov = unique[0], unique[1]
+        assert primary["external_id"] == "instahyre-900100"
+        assert primary["source"] == "instahyre"
+        assert primary["title"] == "Senior Python Engineer"
+        assert primary["company"] == "SynthCorp"
+        assert primary["url"] == trusted_rec["url"]
+        assert primary["description"] == trusted_rec["description"]
+        assert primary["availability_status"] == "open"
+        assert primary["closed_reason"] == ""
+        assert primary[EXTERNAL_ID_TRUST_KEY] == IdentityTrust.VERIFIED_NATIVE.value
 
-    # Also verify exact-content match [untrusted, trusted] promotes trust tier without provisional demotion
-    same_content_untrusted = {**trusted_second, EXTERNAL_ID_TRUST_KEY: IdentityTrust.UNTRUSTED.value}
-    uniq_eq, st_eq = deduplicate_jobs_detailed([same_content_untrusted, trusted_second], strict_imports=False)
+        assert prov["external_id"].startswith("manual:prov:")
+        assert prov["title"] == "Poisoned Title"
+        assert prov["company"] == "OtherCo"
+        assert prov[EXTERNAL_ID_TRUST_KEY] == IdentityTrust.UNTRUSTED.value
+
+    # 2. F-18: Same posting (matching core identity/content) collapses to 1 trusted record
+    same_posting_untrusted = {
+        **trusted_rec,
+        "description": "Shorter snippet from untrusted import.",
+        EXTERNAL_ID_TRUST_KEY: IdentityTrust.UNTRUSTED.value,
+    }
+    uniq_same, st_same = deduplicate_jobs_detailed([same_posting_untrusted, trusted_rec], strict_imports=False)
+    assert len(uniq_same) == 1 and st_same["conflict_count"] == 0
+    assert uniq_same[0]["external_id"] == "instahyre-900100"
+    assert uniq_same[0]["description"] == trusted_rec["description"]
+    assert uniq_same[0][EXTERNAL_ID_TRUST_KEY] == IdentityTrust.VERIFIED_NATIVE.value
+
+    # Exact content match [untrusted, trusted] also promotes trust tier without provisional demotion
+    same_content_untrusted = {**trusted_rec, EXTERNAL_ID_TRUST_KEY: IdentityTrust.UNTRUSTED.value}
+    uniq_eq, st_eq = deduplicate_jobs_detailed([same_content_untrusted, trusted_rec], strict_imports=False)
     assert len(uniq_eq) == 1 and st_eq["conflict_count"] == 0
     assert uniq_eq[0][EXTERNAL_ID_TRUST_KEY] == IdentityTrust.VERIFIED_NATIVE.value
 
@@ -420,3 +441,350 @@ def test_f13_naukri_fallback_id_distinguishes_city_and_url_without_jobid():
         ]
     }
     assert len(parse_naukri_job_details(dup_payload)) == 1
+
+
+# --- Quality-First Corrective Pass: F-22, F-23, F-11/F-12, F-24, F-25 ---
+
+
+def test_f22_and_f23_import_endpoints_pairing_partial_and_total_failure(isolated_db: Path):
+    from fastapi.testclient import TestClient
+    from app.database import list_matches
+    from app.main import app
+
+    cand_id = save_candidate({
+        "name": "Pair Cand",
+        "email": "pair@example.com",
+        "total_experience": 5.0,
+        "skills": ["Python", "SQL", "Docker"],
+        "target_locations": ["Bengaluru", "Remote"],
+    })
+    save_search_config({
+        "target_roles": ["Backend Engineer"],
+        "target_locations": ["Bengaluru", "Remote"],
+        "target_country": "India",
+        "require_experience": False,
+        "min_skill_match": 1,
+    }, candidate_id=cand_id)
+
+    three_jobs = [
+        {"external_id": "pair-a", "title": "Alpha Engineer", "company": "AlphaCo", "location": "Bengaluru", "description": "Python SQL Docker backend role Alpha."},
+        {"external_id": "pair-b", "title": "Bravo Engineer", "company": "BravoCo", "location": "Bengaluru", "description": "Python SQL Docker backend role Bravo."},
+        {"external_id": "pair-c", "title": "Charlie Engineer", "company": "CharlieCo", "location": "Bengaluru", "description": "Python SQL Docker backend role Charlie."},
+    ]
+    real_detailed = upsert_job_detailed
+
+    # F-22: fail job 1 (first), job 2 (middle), and job 3 (last) via /api/jobs/import-browser
+    for fail_title in ("Alpha Engineer", "Bravo Engineer", "Charlie Engineer"):
+        with get_conn() as conn:
+            conn.execute("DELETE FROM matches")
+            conn.execute("DELETE FROM jobs")
+
+        def fail_one(job_dict, _target=fail_title):
+            if job_dict.get("title") == _target:
+                raise RuntimeError("simulated upsert failure")
+            return real_detailed(job_dict)
+
+        with TestClient(app) as client, patch("app.main.upsert_job_detailed", side_effect=fail_one), patch("app.main.fetch_full_job_description", side_effect=lambda j, **_kw: j):
+            resp = client.post(
+                f"/api/jobs/import-browser?candidate_id={cand_id}",
+                json={"source": "naukri", "content": json.dumps(three_jobs)},
+            )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["status"] == "partial"
+        assert body["failed_count"] == 1
+        assert body["imported_count"] == 2
+        assert len(body["saved_job_ids"]) == 2
+        assert len(body["parsed_jobs"]) == 2
+
+        parsed_titles = {pj["title"] for pj in body["parsed_jobs"]}
+        expected_titles = {"Alpha Engineer", "Bravo Engineer", "Charlie Engineer"} - {fail_title}
+        assert parsed_titles == expected_titles
+
+        # Every saved match evaluation MUST point to the exact saved_id of its own job title
+        matches = list_matches(cand_id)
+        assert len(matches) == 2
+        for pj in body["parsed_jobs"]:
+            stored_job = get_job(pj["job_id"])
+            assert stored_job is not None
+            assert stored_job["title"] == pj["title"]
+            assert any(m["job_id"] == pj["job_id"] and m["title"] == pj["title"] for m in matches)
+
+    # F-23: partial (HTTP 200 status="partial", failed_count=1) and total failure (HTTP 500)
+    # across /api/jobs/import, /api/jobs/import-url, and /api/jobs/import-browser
+    two_jobs_json = json.dumps(three_jobs[:2])
+
+    def fail_bravo(job_dict):
+        if job_dict.get("title") == "Bravo Engineer":
+            raise RuntimeError("partial db error")
+        return real_detailed(job_dict)
+
+    def fail_all(_job_dict):
+        raise RuntimeError("total db outage")
+
+    mock_feed = MagicMock(text=two_jobs_json)
+    mock_feed.raise_for_status = MagicMock()
+
+    with TestClient(app) as client, patch("app.ingestion.httpx.get", return_value=mock_feed), patch("app.main.fetch_full_job_description", side_effect=lambda j, **_kw: j):
+        # Partial across all 3 endpoints (clear DB before each so Alpha counts as newly imported)
+        with patch("app.main.upsert_job_detailed", side_effect=fail_bravo):
+            for call_fn in (
+                lambda: client.post("/api/jobs/import", json={"format": "json", "content": two_jobs_json}),
+                lambda: client.post("/api/jobs/import-url", json={"url": "https://feeds.example.org/jobs.json", "format": "json"}),
+                lambda: client.post(f"/api/jobs/import-browser?candidate_id={cand_id}", json={"source": "naukri", "content": two_jobs_json}),
+            ):
+                with get_conn() as conn:
+                    conn.execute("DELETE FROM matches")
+                    conn.execute("DELETE FROM jobs")
+                r = call_fn()
+                assert r.status_code == 200
+                data = r.json()
+                assert data["status"] == "partial"
+                assert data["failed_count"] == 1
+                assert data["imported_count"] == 1
+
+        # Total failure across all 3 endpoints -> HTTP 500 structured detail
+        with patch("app.main.upsert_job_detailed", side_effect=fail_all):
+            r_imp_f = client.post("/api/jobs/import", json={"format": "json", "content": two_jobs_json})
+            r_url_f = client.post("/api/jobs/import-url", json={"url": "https://feeds.example.org/jobs.json", "format": "json"})
+            r_brw_f = client.post(f"/api/jobs/import-browser?candidate_id={cand_id}", json={"source": "naukri", "content": two_jobs_json})
+        for r in (r_imp_f, r_url_f, r_brw_f):
+            assert r.status_code == 500
+            detail = r.json()["detail"]
+            assert detail["status"] == "failed"
+            assert detail["imported_count"] == 0
+            assert detail["failed_count"] == 2
+
+
+def test_f11_f12_persisted_partial_status_in_source_runs_scan_runs_and_assisted_scan(isolated_db: Path):
+    from fastapi.testclient import TestClient
+    from app.database import list_scan_runs, upsert_job as real_upsert_job
+    from app.main import app
+    from app.scheduler import BackgroundScheduler
+    from app.sources.base import NormalizedJob
+    from app.sources.manager import SourceManager
+
+    cand_id = save_candidate({
+        "name": "Status Cand",
+        "email": "status@example.com",
+        "total_experience": 4.0,
+        "skills": ["Python"],
+        "target_locations": ["Bengaluru", "Remote"],
+    })
+    save_search_config({
+        "target_roles": ["Backend Engineer"],
+        "target_locations": ["Bengaluru", "Remote"],
+        "target_country": "India",
+        "enabled_sources": ["company_careers"],
+        "require_experience": False,
+        "min_skill_match": 1,
+    }, candidate_id=cand_id)
+
+    class ThreeJobSource:
+        def source_name(self): return "company_careers"
+        def display_name(self): return "Company Careers"
+        def mode(self): return "DIRECT_API"
+        def is_enabled(self): return True
+        def enabled_by_default(self): return True
+        def search(self, _cfg):
+            return [
+                NormalizedJob(title="Backend Engineer", company="A", location="Bengaluru", url="https://boards.greenhouse.io/a/jobs/1", source="company_careers", external_id="s-1", identity_trust=IdentityTrust.VERIFIED_NATIVE.value, description="Python role A."),
+                NormalizedJob(title="Backend Engineer", company="B", location="Bengaluru", url="https://boards.greenhouse.io/b/jobs/2", source="company_careers", external_id="s-2", identity_trust=IdentityTrust.VERIFIED_NATIVE.value, description="Python role B."),
+                NormalizedJob(title="Backend Engineer", company="C", location="Bengaluru", url="https://boards.greenhouse.io/c/jobs/3", source="company_careers", external_id="s-3", identity_trust=IdentityTrust.VERIFIED_NATIVE.value, description="Python role C."),
+            ]
+
+    mgr = SourceManager()
+    mgr.register_source(ThreeJobSource())
+
+    def fail_second(job_dict):
+        if job_dict.get("external_id") == "s-2":
+            raise RuntimeError("lock timeout")
+        return real_upsert_job(job_dict)
+
+    # 1. Scheduler persists PARTIAL / partial
+    sched = BackgroundScheduler()
+    with patch("app.scheduler.source_manager", mgr), patch("app.scheduler.fetch_full_job_description", side_effect=lambda j, **_kw: j), patch("app.scheduler.upsert_job", side_effect=fail_second):
+        sched_res = sched.run_scheduled_scan()
+    assert sched_res["status"] == "partial"
+    assert list_source_runs(limit=1)[0]["status"] == "PARTIAL"
+    assert list_source_runs(limit=1)[0]["jobs_saved"] == 2
+    assert list_source_runs(limit=1)[0]["jobs_failed"] == 1
+    assert list_scan_runs(limit=1)[0]["status"] == "partial"
+
+    # 2. Manual search scan persists PARTIAL / partial
+    with TestClient(app) as client, patch("app.main.source_manager", mgr), patch("app.main.fetch_full_job_description", side_effect=lambda j, **_kw: j), patch("app.main.upsert_job", side_effect=fail_second):
+        scan_res = client.post(f"/api/search/run?candidate_id={cand_id}")
+    assert scan_res.status_code == 200
+    assert scan_res.json()["status"] == "partial"
+    assert scan_res.json()["saved"] == 2
+    assert scan_res.json()["failed"] == 1
+    assert list_source_runs(limit=1)[0]["status"] == "PARTIAL"
+    assert list_source_runs(limit=1)[0]["jobs_saved"] == 2
+    assert list_source_runs(limit=1)[0]["jobs_failed"] == 1
+    assert list_scan_runs(limit=1)[0]["status"] == "partial"
+
+    # 3. CLI scan persists PARTIAL / partial
+    import argparse
+    from app import cli as cli_mod
+
+    args = argparse.Namespace(source="all", no_enrich=True, json=True, candidate_id=cand_id)
+    with patch("app.cli.source_manager", mgr), patch("app.cli.upsert_job", side_effect=fail_second):
+        cli_mod.run_scan_command(args)
+    assert list_source_runs(limit=1)[0]["status"] == "PARTIAL"
+    assert list_source_runs(limit=1)[0]["jobs_saved"] == 2
+    assert list_source_runs(limit=1)[0]["jobs_failed"] == 1
+    assert list_scan_runs(limit=1)[0]["status"] == "partial"
+
+    # 4. Assisted scan persists jobs_saved=2, jobs_failed=1, PARTIAL / partial (never 3 / SUCCESS / completed)
+    assisted_scan_output = {
+        "status": "success",
+        "jobs": [
+            {"external_id": "naukri:a-1", "source": "naukri", "title": "Backend Engineer", "company": "A1", "location": "Bengaluru", "description": "Python A1", "url": "https://www.naukri.com/a-1"},
+            {"external_id": "naukri:a-2", "source": "naukri", "title": "Backend Engineer", "company": "A2", "location": "Bengaluru", "description": "Python A2", "url": "https://www.naukri.com/a-2"},
+            {"external_id": "naukri:a-3", "source": "naukri", "title": "Backend Engineer", "company": "A3", "location": "Bengaluru", "description": "Python A3", "url": "https://www.naukri.com/a-3"},
+        ],
+    }
+
+    def fail_a2(job_dict):
+        if job_dict.get("external_id") == "naukri:a-2":
+            raise RuntimeError("assisted upsert error")
+        return real_upsert_job(job_dict)
+
+    with (
+        TestClient(app) as client,
+        patch("app.main.browser_discovery.run_browser_scan", return_value=assisted_scan_output),
+        patch("app.main.fetch_full_job_description", side_effect=lambda j, **_kw: j),
+        patch("app.main.upsert_job", side_effect=fail_a2),
+    ):
+        r_ast = client.post(
+            f"/api/browser/assisted-scan?candidate_id={cand_id}",
+            json={"url": "https://www.naukri.com/jobs", "source": "naukri"},
+        )
+    assert r_ast.status_code == 200
+    assert r_ast.json()["status"] == "partial"
+    assert r_ast.json()["saved"] == 2
+    assert r_ast.json()["failed"] == 1
+    ast_source_run = list_source_runs(limit=1)[0]
+    assert ast_source_run["status"] == "PARTIAL"
+    assert ast_source_run["jobs_saved"] == 2
+    assert ast_source_run["jobs_failed"] == 1
+    assert list_scan_runs(limit=1)[0]["status"] == "partial"
+
+
+def test_f24_case_insensitive_indexed_source_lookup(isolated_db: Path):
+    # Verify both queries use idx_jobs_source (covering index + indexed IN filter)
+    with get_conn() as conn:
+        plan_distinct = conn.execute("EXPLAIN QUERY PLAN SELECT DISTINCT source FROM jobs WHERE source IS NOT NULL").fetchall()
+        plan_lookup = conn.execute(
+            "EXPLAIN QUERY PLAN SELECT id, external_id, source, company, title, location, url, application_url "
+            "FROM jobs WHERE source IN (?, ?) AND (url != '' OR application_url != '') ORDER BY id ASC",
+            ("LinkedIn", "TimesJobs"),
+        ).fetchall()
+    assert "idx_jobs_source" in " | ".join(str(r[3]) for r in plan_distinct)
+    assert "idx_jobs_source" in " | ".join(str(r[3]) for r in plan_lookup)
+    assert "SCAN jobs" not in " | ".join(str(r[3]) for r in plan_lookup)
+
+    li = upsert_job_detailed({
+        "external_id": "linkedin-case-1",
+        "source": "LinkedIn",
+        "title": "Platform Engineer",
+        "company": "CaseCo",
+        "location": "Bengaluru",
+        "url": "https://www.linkedin.com/jobs/view/55566677",
+        "description": "Original LinkedIn row.",
+        EXTERNAL_ID_TRUST_KEY: IdentityTrust.VERIFIED_NATIVE.value,
+    })
+    tj = upsert_job_detailed({
+        "external_id": "timesjobs-case-2",
+        "source": "TimesJobs",
+        "title": "Java Engineer",
+        "company": "TimeCo",
+        "location": "Pune",
+        "url": "https://www.timesjobs.com/job-detail/889900",
+        "description": "Original TimesJobs row.",
+        EXTERNAL_ID_TRUST_KEY: IdentityTrust.VERIFIED_NATIVE.value,
+    })
+
+    li_imp = upsert_job_detailed({
+        "external_id": "linkedin:55566677",
+        "source": "linkedin",
+        "title": "Platform Engineer",
+        "company": "CaseCo",
+        "location": "Bengaluru",
+        "url": "https://www.linkedin.com/jobs/view/55566677?refId=TRACK123",
+        "description": "Imported snippet.",
+        EXTERNAL_ID_TRUST_KEY: IdentityTrust.UNTRUSTED.value,
+    })
+    tj_imp = upsert_job_detailed({
+        "external_id": "timesjobs:889900",
+        "source": "timesjobs",
+        "title": "Java Engineer",
+        "company": "TimeCo",
+        "location": "Pune",
+        "url": "https://www.timesjobs.com/job-detail/889900?utm_source=email",
+        "description": "Imported snippet.",
+        EXTERNAL_ID_TRUST_KEY: IdentityTrust.UNTRUSTED.value,
+    })
+    assert li_imp["action"] == "duplicate" and li_imp["job_id"] == li["job_id"]
+    assert tj_imp["action"] == "duplicate" and tj_imp["job_id"] == tj["job_id"]
+    assert count_jobs() == 2
+
+
+def test_f25_repeated_trusted_rescans_reuse_single_provisional_row(isolated_db: Path):
+    manual_orig = upsert_job_detailed({
+        "external_id": "naukri-555123",
+        "source": "manual",
+        "title": "Manual Role",
+        "company": "ManualCo",
+        "location": "Delhi",
+        "url": "https://manual.example.org/555123",
+        "description": "Manual row holding native ID.",
+        EXTERNAL_ID_TRUST_KEY: IdentityTrust.UNTRUSTED.value,
+    })
+    manual_id = manual_orig["job_id"]
+
+    # First trusted rescan inserts exactly 1 provisional row
+    scan1 = upsert_job_detailed({
+        "external_id": "naukri-555123",
+        "source": "naukri",
+        "title": "Connector Backend Role",
+        "company": "NaukriCo",
+        "location": "Bengaluru",
+        "url": "https://www.naukri.com/job-listings-555123",
+        "description": "Initial trusted Naukri scan description with Python and FastAPI.",
+        "salary": "35 LPA",
+        "raw": {"meta": {"recruiter": "Alice"}},
+        EXTERNAL_ID_TRUST_KEY: IdentityTrust.VERIFIED_NATIVE.value,
+    })
+    assert scan1["action"] == "conflict_inserted"
+    assert scan1["external_id"].startswith("naukri:prov:")
+    prov_id = scan1["job_id"]
+    assert prov_id != manual_id
+    assert count_jobs() == 2
+
+    # Second trusted rescan with updated content MUST update the SAME provisional row (count stays 2!)
+    scan2 = upsert_job_detailed({
+        "external_id": "naukri-555123",
+        "source": "naukri",
+        "title": "Connector Backend Role",
+        "company": "NaukriCo",
+        "location": "Bengaluru",
+        "url": "https://www.naukri.com/job-listings-555123",
+        "description": "Updated trusted Naukri scan description with Python, FastAPI, PostgreSQL, and Kafka.",
+        "salary": "",
+        "raw": {"meta": {"recruiter": "", "round": "live"}},
+        EXTERNAL_ID_TRUST_KEY: IdentityTrust.VERIFIED_NATIVE.value,
+    })
+    assert scan2["action"] == "updated"
+    assert scan2["job_id"] == prov_id
+    assert scan2["external_id"] == scan1["external_id"]
+    assert count_jobs() == 2
+
+    # Original manual row is completely untouched; provisional row got sparse-safe trusted update
+    assert get_job(manual_id)["company"] == "ManualCo"
+    assert get_job(manual_id)["description"] == "Manual row holding native ID."
+    prov_row = get_job(prov_id)
+    assert "PostgreSQL, and Kafka" in prov_row["description"]
+    assert prov_row["salary"] == "35 LPA"
+    assert prov_row["raw"]["meta"] == {"recruiter": "Alice", "round": "live"}
+    assert prov_row["raw"]["conflict_origin"] == {"requested_external_id": "naukri-555123", "source": "naukri"}

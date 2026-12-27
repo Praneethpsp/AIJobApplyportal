@@ -766,7 +766,7 @@ def run_browser_assisted_scan(
                     "run_id": run_id,
                     "display_name": src_name.replace("_", " ").title(),
                     "mode": "BROWSER",
-                    "run_status": "SUCCESS",
+                    "run_status": source_run_status,
                     "raw_found": len(extracted_jobs),
                     "found": len(extracted_jobs),
                     "duration_ms": duration_ms,
@@ -779,6 +779,8 @@ def run_browser_assisted_scan(
                     "display_name": src_name.replace("_", " ").title(),
                     "mode": "BROWSER",
                     "raw_found": len(extracted_jobs),
+                    "jobs_saved": len(saved_jobs),
+                    "jobs_failed": failed_jobs,
                     "location_rejected": loc_rejected,
                     "duplicates_skipped": dup_count,
                     "eligible": eligible_count,
@@ -1756,6 +1758,7 @@ def _persist_import_batch(
     dedup_stats: dict[str, Any],
 ) -> dict[str, Any]:
     saved_ids: list[int] = []
+    saved_pairs: list[tuple[dict[str, Any], int]] = []
     primary_id_by_ext_id: dict[str, int] = {}
     conflict_details: list[dict[str, Any]] = []
     imported_count = 0
@@ -1779,6 +1782,7 @@ def _persist_import_batch(
             continue
         saved_id = int(res["job_id"])
         saved_ids.append(saved_id)
+        saved_pairs.append((job, saved_id))
         ext_id = res.get("external_id")
         if batch_conflict is None:
             if res.get("conflict") and res["conflict"].get("existing_job_id") and submitted_ext_id:
@@ -1806,11 +1810,12 @@ def _persist_import_batch(
     batch_status = (
         "partial"
         if (saved_ids and failed_count)
-        else ("error" if (failed_count and not saved_ids) else "ok")
+        else ("failed" if (failed_count and not saved_ids) else "success")
     )
     return {
         "status": batch_status,
         "saved_ids": saved_ids,
+        "saved_pairs": saved_pairs,
         "imported_count": imported_count,
         "exact_duplicate_count": exact_duplicate_count,
         "updated_count": updated_count,
@@ -1932,10 +1937,22 @@ def import_jobs_text(payload: dict[str, str]) -> dict[str, Any]:
         unique, dedup_stats = deduplicate_jobs_detailed(raw_jobs, strict_imports=True)
         summary = _persist_import_batch(unique, dedup_stats)
         ids = summary["saved_ids"]
+        if len(ids) == 0 and summary["failed_count"] > 0:
+            raise HTTPException(
+                status_code=500,
+                detail={
+                    "message": f"All {summary['failed_count']} job(s) failed to persist.",
+                    "status": "failed",
+                    "imported_count": 0,
+                    "failed_count": summary["failed_count"],
+                },
+            )
         return {
+            "status": summary["status"],
             "imported": summary["imported_count"],
             "imported_count": summary["imported_count"],
             "exact_duplicate_count": summary["exact_duplicate_count"],
+            "failed_count": summary["failed_count"],
             "skipped_count": summary["skipped_count"],
             "job_ids": ids,
             "conflict_count": summary["conflict_count"],
@@ -2002,7 +2019,18 @@ def import_browser_discovered_jobs(
 
     summary = _persist_import_batch(enriched_jobs, dedup_stats)
     saved_ids = summary["saved_ids"]
+    saved_pairs = summary["saved_pairs"]
     conflicts = summary["conflict_details"]
+    if len(saved_ids) == 0 and summary["failed_count"] > 0:
+        raise HTTPException(
+            status_code=500,
+            detail={
+                "message": f"All {summary['failed_count']} job(s) failed to persist.",
+                "status": "failed",
+                "imported_count": 0,
+                "failed_count": summary["failed_count"],
+            },
+        )
 
     # 5. Run matching hard gates if candidate exists (same rules as normal scans)
     passed_hard_gates = 0
@@ -2032,7 +2060,7 @@ def import_browser_discovered_jobs(
         cand_dict["strict_ctc_filter"] = strict_ctc
         req_exp = bool(config.get("require_experience", True))
         min_skills = int(config.get("min_skill_match", 1))
-        for j_dict, j_id in zip(enriched_jobs, saved_ids):
+        for j_dict, j_id in saved_pairs:
             result = evaluate_match(
                 cand_dict,
                 j_dict,
@@ -2077,6 +2105,7 @@ def import_browser_discovered_jobs(
                     other_rejected += 1
 
     return {
+        "status": summary["status"],
         "raw_imported": raw_count,
         "location_passed": len(location_passed_jobs),
         "location_rejected": location_rejected_count,
@@ -2084,12 +2113,14 @@ def import_browser_discovered_jobs(
         "duplicates_skipped": summary["exact_duplicate_count"],
         "imported_count": summary["imported_count"],
         "newly_saved": summary["imported_count"],
+        "failed_count": summary["failed_count"],
         "exact_duplicate_count": summary["exact_duplicate_count"],
         "skipped_count": summary["skipped_count"] + location_rejected_count,
         "is_all_duplicates": (
             raw_count > 0
             and summary["imported_count"] == 0
             and summary["conflict_count"] == 0
+            and summary["failed_count"] == 0
             and summary["exact_duplicate_count"] > 0
         ),
         "parsed_jobs": parsed_summary,
@@ -2121,10 +2152,22 @@ def import_jobs_feed_url(payload: dict[str, str]) -> dict[str, Any]:
         unique, dedup_stats = deduplicate_jobs_detailed(raw_jobs, strict_imports=True)
         summary = _persist_import_batch(unique, dedup_stats)
         ids = summary["saved_ids"]
+        if len(ids) == 0 and summary["failed_count"] > 0:
+            raise HTTPException(
+                status_code=500,
+                detail={
+                    "message": f"All {summary['failed_count']} job(s) failed to persist.",
+                    "status": "failed",
+                    "imported_count": 0,
+                    "failed_count": summary["failed_count"],
+                },
+            )
         return {
+            "status": summary["status"],
             "imported": summary["imported_count"],
             "imported_count": summary["imported_count"],
             "exact_duplicate_count": summary["exact_duplicate_count"],
+            "failed_count": summary["failed_count"],
             "skipped_count": summary["skipped_count"],
             "job_ids": ids,
             "conflict_count": summary["conflict_count"],
@@ -2132,6 +2175,8 @@ def import_jobs_feed_url(payload: dict[str, str]) -> dict[str, Any]:
             "conflicts": summary["conflicts"],
             "ambiguous_count": summary["ambiguous_count"],
         }
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Could not import URL: {exc}") from exc
 

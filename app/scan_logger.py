@@ -19,6 +19,7 @@ _URL_RE = re.compile(r"https?://[^\s\"'<>]+")
 
 OUTCOME_LABELS = {
     "ok": "OK",
+    "partial": "PARTIAL",
     "empty": "EMPTY (0)",
     "blocked": "BLOCKED/LOGIN",
     "failed": "ERROR",
@@ -31,6 +32,8 @@ def classify_source_outcome(status: str | None, found: int = 0) -> str:
     norm = str(status or "").strip().upper()
     if norm == "DISABLED":
         return "disabled"
+    if norm == "PARTIAL" or "PARTIAL" in norm:
+        return "partial"
     if norm in {"ERROR", "PARSE_SCHEMA_DRIFT"}:
         return "failed"
     if norm in {
@@ -73,14 +76,16 @@ def compute_scan_status(
     sources_blocked: int,
     sources_failed: int,
     fatal_error: str | None = None,
+    *,
+    has_partial: bool = False,
 ) -> str:
     if fatal_error:
         return "failed"
     if sources_attempted == 0:
         return "completed"
-    if sources_failed > 0 and sources_ok == 0 and sources_empty == 0:
+    if sources_failed > 0 and sources_ok == 0 and sources_empty == 0 and not has_partial:
         return "failed"
-    if sources_failed > 0 or sources_blocked > 0:
+    if has_partial or sources_failed > 0 or sources_blocked > 0:
         return "partial"
     return "completed"
 
@@ -103,7 +108,7 @@ def summarize_source_rows(
         if outcome == "disabled":
             continue
         counts["sources_attempted"] += 1
-        if outcome == "ok":
+        if outcome in {"ok", "partial"}:
             counts["sources_ok"] += 1
         elif outcome == "empty":
             counts["sources_empty"] += 1
@@ -334,6 +339,14 @@ def build_source_rows_from_metrics(
         else:
             saved = max(0, raw_found - loc_rej - dups) if bd else int(s_info.get("found") or raw_found)
         jobs_failed = int(bd["jobs_failed"]) if ("jobs_failed" in bd and bd["jobs_failed"] is not None) else None
+        row_status = str(raw_status).upper()
+        if jobs_failed is not None and jobs_failed > 0:
+            if saved > 0:
+                row_status = "PARTIAL"
+                outcome = "partial"
+            else:
+                row_status = "FAILED"
+                outcome = "failed"
         err_msg = s_info.get("error") or (s_info.get("message") if outcome in {"blocked", "failed"} else None)
         url = s_info.get("url") or bd.get("url") or extract_url_from_message(err_msg)
 
@@ -342,7 +355,7 @@ def build_source_rows_from_metrics(
             "source_name": s_name,
             "display_name": s_info.get("display_name") or bd.get("display_name") or s_name.replace("_", " ").title(),
             "mode": s_info.get("mode") or bd.get("mode") or "",
-            "status": str(raw_status).upper(),
+            "status": row_status,
             "outcome": outcome,
             "jobs_found": raw_found,
             "raw_found": raw_found,
@@ -398,6 +411,7 @@ def finalize_and_log_scan(
             try:
                 update_source_run_metrics(
                     int(run_id),
+                    status=(row["status"] if row.get("jobs_failed") else None),
                     jobs_saved=row["jobs_saved"],
                     jobs_failed=row.get("jobs_failed"),
                     raw_found=row["raw_found"],
@@ -414,6 +428,7 @@ def finalize_and_log_scan(
                 logger.warning("Failed to update source_runs row #%s: %s", run_id, exc)
 
     counts = summarize_source_rows(source_rows, disabled_sources)
+    has_partial = any(r.get("outcome") == "partial" for r in source_rows)
     overall_status = compute_scan_status(
         sources_attempted=counts["sources_attempted"],
         sources_ok=counts["sources_ok"],
@@ -421,6 +436,7 @@ def finalize_and_log_scan(
         sources_blocked=counts["sources_blocked"],
         sources_failed=counts["sources_failed"],
         fatal_error=error_message,
+        has_partial=has_partial,
     )
 
     cfg = search_config or {}
